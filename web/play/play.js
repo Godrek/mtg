@@ -1,8 +1,10 @@
+import { loadArt, cardArt } from "./art.js";
 const $ = id => document.getElementById(id);
 let worker = null, state = null, selected = null, filter = false, pending = false;
 let serial = 0, timer, ready = false;
 const SAVE_KEY="mtg-goldfish-save-v1", DRAFT_KEY="mtg-goldfish-deck-v1";
 let coverage=null, checkedDraft=null, storageAvailable=true;
+let artEnabled=true;
 function readLocal(key) {
   try { return localStorage.getItem(key); }
   catch(e) { storageAvailable=false; return null; }
@@ -71,6 +73,8 @@ function disableControls() {
   $("save-game").disabled=pending||!ready||!state||!storageAvailable;
   $("load-game").disabled=pending||!ready||!hasSave;
   $("delete-save").disabled=pending||!hasSave;
+  $("export-game").disabled=pending||!ready||!state;
+  $("import-game").disabled=pending||!ready;
   $("undo").disabled = pending || !state?.can_undo;
   $("pass").disabled = pending || !state?.actions.some(a=>a.kind==="pass");
   $("end-turn").disabled = pending || !state?.actions.some(a=>a.kind==="end_turn");
@@ -93,12 +97,19 @@ function connect() {
     if(!data.ok){
       if(data.fatal){fail(data.error);return;}
       status(data.error,"fail");
-      if(data.type==="load"||data.type==="save")saveNotice(data.error);
+      if(["load","save","export"].includes(data.type))saveNotice(data.error);
       if(data.type==="inspect"||data.type==="custom")$("coverage").replaceChildren(text("p",data.error,"coverage-error"));
       disableControls();return;
     }
     ready=true;
     if(data.type==="inspect"){renderCoverage(data.report);status("Coverage checked.");disableControls();return;}
+    if(data.type==="export"){
+      const blob=new Blob([data.save],{type:"application/json"});
+      const url=URL.createObjectURL(blob), link=document.createElement("a");
+      link.href=url;link.download="mtg-goldfish-save.json";document.body.append(link);link.click();link.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+      saveNotice("Save file exported. Open it on another device.");status("Ready");disableControls();return;
+    }
     if(data.type==="save"){
       if(writeLocal(SAVE_KEY,data.save))saveNotice("Saved in this browser. Loading restores this position.");
       status("Ready");disableControls();return;
@@ -147,6 +158,8 @@ function cardButton(c,zone){
   b.setAttribute("aria-pressed",String(selected===c.id));
   b.setAttribute("aria-label",c.name+" #"+c.id+(c.tapped?", tapped":""));
   b.append(text("span",c.name,"card-name"),text("span",c.kind+(c.token?" · Token":""),"card-kind"));
+  const image=artEnabled?cardArt(c):null;
+  if(image)b.append(image);
   if(c.oracle)b.append(text("span",c.oracle,"card-oracle"));
   const markers=[c.tapped?"Tapped":"",c.sick?"Sick":"",c.damage?c.damage+" damage":"",c.counters?(c.counters>0?"+":"")+c.counters+" counters":"",c.loyalty!==null?c.loyalty+" loyalty":"",c.attached_to!==null?"Attached #"+c.attached_to:""].filter(Boolean);
   if(markers.length)b.append(text("span",markers.join(" · "),"card-markers"));
@@ -207,6 +220,7 @@ function render(){
     text("p",c.oracle||"No rules text","detail-oracle"),
     text("p",[c.stats,c.tapped?"Tapped":"",c.sick?"Summoning sick":"",c.damage?c.damage+" damage":"",c.counters?c.counters+" net counters":"",c.loyalty!==null?c.loyalty+" loyalty":"",c.attached_to!==null?"Attached to #"+c.attached_to:""].filter(Boolean).join(" · "),"detail-meta")
   ]:[text("p","Tap a card to inspect it and filter its legal actions.","muted")]));
+  if(c&&artEnabled){const image=cardArt(c,true);if(image)$("card-detail").prepend(image);}
   renderActions();disableControls();
 }
 $("new-game").onclick=()=>{
@@ -220,6 +234,7 @@ $("end-turn").onclick=()=>apply(state?.actions.find(a=>a.kind==="end_turn"));
 $("all-actions").onclick=()=>{filter=false;renderActions();};
 $("selected-actions").onclick=()=>{filter=true;renderActions();};
 $("clear-selection").onclick=()=>{selected=null;filter=false;render();};
+$("show-board").onclick=$("back-board").onclick=()=>{$("battlefield").scrollIntoView({block:"center",behavior:"smooth"});};
 $("show-actions").onclick=()=>{$("actions-title").scrollIntoView({block:"start",behavior:"smooth"});};
 $("deck-name").oninput=invalidateCoverage;
 $("deck-text").oninput=invalidateCoverage;
@@ -261,4 +276,24 @@ try {
 } catch(e) { /* Invalid draft is ignored; game saves remain separate. */ }
 if(!storageAvailable)saveNotice("Local storage is unavailable in this browser.");
 else if(readLocal(SAVE_KEY)!==null)saveNotice("Saved game available. Resume whenever you are ready.");
+$("export-game").onclick=()=>send("export");
+$("import-game").onclick=()=>$("save-file").click();
+$("save-file").onchange=async()=>{
+  const file=$("save-file").files?.[0];$("save-file").value="";
+  if(!file)return;
+  if(file.size>2*1024*1024){saveNotice("Save exceeds 2 MiB.");return;}
+  try{
+    const save=await file.text();
+    if(pending||!ready||!canReplace())return;
+    selected=null;filter=false;send("load",{save});
+  }catch(e){saveNotice("Could not read save: "+String(e));}
+};
+artEnabled=readLocal("mtg-goldfish-art")!=="off";
+$("art-toggle").checked=artEnabled;
+$("art-toggle").onchange=()=>{
+  artEnabled=$("art-toggle").checked;
+  try{localStorage.setItem("mtg-goldfish-art",artEnabled?"on":"off");}catch(e){}
+  if(state)render();
+};
+loadArt().then(()=>{if(state&&artEnabled)render();});
 send("init");

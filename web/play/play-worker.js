@@ -35,7 +35,7 @@ self.onmessage = ({ data }) => {
         if (!session) throw new Error("Start a game first");
         if (data.type === "apply") view = JSON.parse(session.apply(data.revision, data.action));
         else if (data.type === "undo") view = JSON.parse(session.undo(data.revision));
-        else if (data.type === "save") save = session.exportSave();
+        else if (data.type === "save" || data.type === "export") save = session.exportSave();
         else throw new Error("Unknown operation");
       }
       self.postMessage({ id: data.id, type: data.type, ok: true, view, report, save });

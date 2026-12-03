@@ -21,6 +21,7 @@
       <button id="new-game" class="primary" disabled>New game</button>
     </div>
   </header>
+  <div class="display-controls"><label><input id="art-toggle" type="checkbox" checked> Card images</label><span class="muted">Scans via Scryfall, when bundled</span></div>
   <div id="status" role="status" data-state="pending">Loading rules engine…</div>
   <section class="m2-controls" aria-label="Decks and saves">
     <details class="panel" id="import-panel">
@@ -38,11 +39,12 @@
     <div class="panel save-panel">
       <div class="zone-title"><h2>Local saved game</h2></div>
       <div class="m2-buttons"><button id="save-game" disabled>Save game</button><button id="load-game" disabled>Resume saved</button><button id="delete-save" disabled>Delete save</button></div>
+      <div class="m2-buttons transfer"><button id="export-game" disabled>Export game</button><button id="import-game" disabled>Open save file</button><input id="save-file" type="file" accept=".json,application/json" hidden></div>
       <p id="save-status" class="muted" role="status">One slot on this browser. Undo history resets when loading.</p>
     </div>
   </section>
   <main id="game" hidden>
-    <section class="scoreboard" aria-label="Game status">
+    <section id="scoreboard" class="scoreboard" aria-label="Game status">
       <div><small>You</small><strong id="life">40</strong></div>
       <div><small>Opponent</small><strong id="opp-life">40</strong></div>
       <div class="phase"><small id="turn">Turn 1</small><strong id="phase">Mulligan</strong><small id="priority"></small></div>
@@ -61,7 +63,7 @@
       </div>
       <aside class="inspector">
         <section class="panel">
-          <div class="zone-title"><h2>Card inspector</h2><button id="clear-selection" class="quiet" hidden>Clear</button></div>
+          <div class="zone-title"><h2>Card inspector</h2><button id="back-board" class="quiet">Table</button><button id="clear-selection" class="quiet" hidden>Clear</button></div>
           <div id="card-detail"><p class="muted">Tap a card to inspect it and filter its legal actions.</p></div>
         </section>
         <section class="panel action-panel" aria-labelledby="actions-title">
@@ -74,12 +76,12 @@
     </div>
     <footer class="toolbar">
       <button id="undo" disabled>↶ Undo</button>
-      <button id="show-actions">Actions</button>
+      <button id="show-board">Table</button><button id="show-actions">Actions</button>
       <button id="pass" class="primary" disabled>Pass priority</button>
       <button id="end-turn" disabled>End turn</button>
     </footer>
   </main>
-  <footer class="bottom"><a href="./probe.html">Engine diagnostics</a><span>Preset or custom decks · local saves</span></footer>
+  <footer class="bottom"><a href="./probe.html">Engine diagnostics</a><span>Preset or custom decks · local saves · portable export</span></footer>
   <script type="module" src="./play.js"></script>
 </body>
 </html>
