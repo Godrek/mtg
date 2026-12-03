@@ -597,7 +597,10 @@ fn resolve_preset(preset: &str) -> (Vec<crate::card::CardId>, Option<crate::card
             (d, Some(c), true)
         }
         "flubs" => {
-            let (d, c) = sample::flubs_commander_deck();
+            let (mut d, c) = sample::flubs_commander_deck();
+            // Flubs returns the 99-card mainboard with the commander separate.
+            // setup_commander_game extracts the commander from the full list.
+            d.push(c);
             (d, Some(c), true)
         }
         "thrun" => {

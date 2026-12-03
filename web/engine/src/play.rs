@@ -280,8 +280,11 @@ mod tests {
             let game = WebSession::new(deck.key).unwrap();
             let view = game.game_view();
             assert_eq!(view.hand.len(), 7, "{}",deck.key);
-            assert_eq!(view.command.len(),1);
-            assert!(view.actions.iter().any(|a|a.kind=="keep"));
+            assert_eq!(view.command.len(), 1, "{}: player command zone", deck.key);
+            assert_eq!(view.library, 92, "{}: player library after drawing seven", deck.key);
+            assert_eq!(game.app.state.players[1].command_zone.len(), 1, "{}: opponent command zone", deck.key);
+            assert_eq!(game.app.state.players[1].library.len(), 92, "{}: opponent library", deck.key);
+            assert!(view.actions.iter().any(|a|a.kind=="keep"), "{}: keep action", deck.key);
         }
     }
     #[test]
