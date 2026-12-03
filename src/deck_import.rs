@@ -58,7 +58,7 @@ impl From<std::io::Error> for DeckImportError {
 
 /// Which section of a deck file we're currently parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeckSection {
+pub enum DeckSection {
     /// Default section (or ~~Mainboard~~) — cards go into the main deck.
     Mainboard,
     /// ~~Commanders~~ section — cards go into the commanders list.
@@ -69,61 +69,63 @@ enum DeckSection {
     TutorTargets,
 }
 
-/// Parse a single card line of the form "N Card Name" and return (card_id, quantity).
-fn parse_card_line(
-    trimmed: &str,
-    raw_line: &str,
-    line_number: usize,
-    card_db: &CardDatabase,
-) -> Result<(u64, u32), DeckImportError> {
-    let first_space = trimmed
-        .find(|c: char| c.is_whitespace())
-        .ok_or_else(|| DeckImportError::InvalidLine {
-            line_number,
-            line: raw_line.to_string(),
-            message: "missing card name after quantity".to_string(),
-        })?;
-    let (qty_str, rest) = trimmed.split_at(first_space);
-    let quantity: u32 = qty_str.parse().map_err(|_| DeckImportError::InvalidLine {
-        line_number,
-        line: raw_line.to_string(),
-        message: "quantity is not a number".to_string(),
-    })?;
-    if quantity == 0 {
-        return Err(DeckImportError::InvalidLine {
-            line_number,
-            line: raw_line.to_string(),
-            message: "quantity must be greater than zero".to_string(),
-        });
+/// A syntactically valid entry, before resolving its card name.
+#[derive(Debug, Clone)]
+pub struct DeckTextRow {
+    pub line_number: usize,
+    pub section: DeckSection,
+    pub name: String,
+    pub quantity: u32,
+}
+
+/// Parse the repository's text format, also accepting plain Commander/Mainboard
+/// headings used by some deck exports. Return every row/error for coverage reports.
+pub fn parse_deck_rows(contents: &str) -> Vec<Result<DeckTextRow, DeckImportError>> {
+    let mut section = DeckSection::Mainboard;
+    let mut rows = Vec::new();
+    for (index, raw_line) in contents.lines().enumerate() {
+        let line_number = index + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() { continue; }
+        let wrapped = trimmed.starts_with("~~") && trimmed.ends_with("~~") && trimmed.len() > 4;
+        let heading = if wrapped { &trimmed[2..trimmed.len()-2] } else { trimmed.trim_end_matches(':') };
+        let known_section = match heading.to_ascii_lowercase().as_str() {
+            "commanders" | "commander" => Some(DeckSection::Commanders),
+            "mainboard" | "main" | "maindeck" => Some(DeckSection::Mainboard),
+            "tutor targets" | "tutortargets" | "tutor_targets" | "targets" => Some(DeckSection::TutorTargets),
+            _ => None,
+        };
+        if let Some(next) = known_section { section = next; continue; }
+        if wrapped { section = DeckSection::Mainboard; continue; }
+        let invalid = |message: &str| DeckImportError::InvalidLine {
+            line_number, line: raw_line.to_string(), message: message.to_string(),
+        };
+        let parsed = (|| {
+            let (qty, name) = trimmed.split_once(char::is_whitespace)
+                .ok_or_else(|| invalid("missing card name after quantity"))?;
+            let quantity: u32 = qty.parse().map_err(|_| invalid("quantity is not a number"))?;
+            if quantity == 0 { return Err(invalid("quantity must be greater than zero")); }
+            let name = name.trim();
+            if name.is_empty() { return Err(invalid("card name is empty")); }
+            Ok(DeckTextRow { line_number, section, name: name.to_string(), quantity })
+        })();
+        rows.push(parsed);
     }
-
-    let name = rest.trim();
-    if name.is_empty() {
-        return Err(DeckImportError::InvalidLine {
-            line_number,
-            line: raw_line.to_string(),
-            message: "card name is empty".to_string(),
-        });
-    }
-
-    let card_id = card_db
-        .find_by_name(name)
-        .ok_or_else(|| DeckImportError::UnknownCard {
-            line_number,
-            name: name.to_string(),
-        })?;
-
-    Ok((card_id, quantity))
+    rows
 }
 
 /// Insert or accumulate a card entry in the given list.
-fn insert_entry(entries: &mut Vec<DeckEntry>, indices: &mut HashMap<u64, usize>, card_id: u64, quantity: u32) {
+fn insert_entry(entries: &mut Vec<DeckEntry>, indices: &mut HashMap<u64, usize>, card_id: u64, quantity: u32, line_number: usize) -> Result<(), DeckImportError> {
     if let Some(index) = indices.get(&card_id).copied() {
-        entries[index].quantity += quantity;
+        entries[index].quantity = entries[index].quantity.checked_add(quantity)
+            .ok_or_else(|| DeckImportError::InvalidLine {
+                line_number, line: String::new(), message: "combined quantity exceeds limit".into(),
+            })?;
     } else {
         indices.insert(card_id, entries.len());
         entries.push(DeckEntry { card_id, quantity });
     }
+    Ok(())
 }
 
 pub fn import_deck_from_file<P: AsRef<Path>>(
@@ -139,6 +141,14 @@ pub fn import_deck_from_file<P: AsRef<Path>>(
         .to_string();
 
     let contents = fs::read_to_string(path)?;
+    import_deck_from_text(&deck_name, &contents, card_db)
+}
+
+/// Shared in-memory parser for native and browser imports.
+pub fn import_deck_from_text(
+    deck_name: &str, contents: &str, card_db: &CardDatabase,
+) -> Result<Decklist, DeckImportError> {
+    if deck_name.trim().is_empty() { return Err(DeckImportError::MissingDeckName); }
     let mut main_entries: Vec<DeckEntry> = Vec::new();
     let mut main_indices: HashMap<u64, usize> = HashMap::new();
     let mut commander_entries: Vec<DeckEntry> = Vec::new();
@@ -146,56 +156,22 @@ pub fn import_deck_from_file<P: AsRef<Path>>(
     let mut tutor_target_ids: Vec<u64> = Vec::new();
     let mut tutor_target_seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
-    let mut section = DeckSection::Mainboard;
-
-    for (line_number, raw_line) in contents.lines().enumerate() {
-        let line_number = line_number + 1;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        // Check for section headers: ~~SectionName~~
-        if trimmed.starts_with("~~") && trimmed.ends_with("~~") && trimmed.len() > 4 {
-            let section_name = &trimmed[2..trimmed.len() - 2];
-            match section_name.to_ascii_lowercase().as_str() {
-                "commanders" | "commander" => {
-                    section = DeckSection::Commanders;
-                }
-                "mainboard" | "main" | "maindeck" => {
-                    section = DeckSection::Mainboard;
-                }
-                "tutor targets" | "tutortargets" | "tutor_targets" | "targets" => {
-                    section = DeckSection::TutorTargets;
-                }
-                _ => {
-                    // Unknown section — treat as mainboard
-                    section = DeckSection::Mainboard;
-                }
-            }
-            continue;
-        }
-
-        let (card_id, quantity) = parse_card_line(trimmed, raw_line, line_number, card_db)?;
-
-        match section {
-            DeckSection::Commanders => {
-                insert_entry(&mut commander_entries, &mut commander_indices, card_id, quantity);
-            }
-            DeckSection::Mainboard => {
-                insert_entry(&mut main_entries, &mut main_indices, card_id, quantity);
-            }
+    for row in parse_deck_rows(contents) {
+        let row = row?;
+        let card_id = card_db.find_by_name(&row.name).ok_or_else(|| DeckImportError::UnknownCard {
+            line_number: row.line_number, name: row.name.clone(),
+        })?;
+        match row.section {
+            DeckSection::Commanders => insert_entry(&mut commander_entries, &mut commander_indices, card_id, row.quantity, row.line_number)?,
+            DeckSection::Mainboard => insert_entry(&mut main_entries, &mut main_indices, card_id, row.quantity, row.line_number)?,
             DeckSection::TutorTargets => {
-                // For tutor targets, only the card identity matters (quantity is ignored).
-                if tutor_target_seen.insert(card_id) {
-                    tutor_target_ids.push(card_id);
-                }
+                if tutor_target_seen.insert(card_id) { tutor_target_ids.push(card_id); }
             }
         }
     }
 
     Ok(Decklist {
-        name: deck_name,
+        name: deck_name.to_string(),
         cards: main_entries,
         commanders: commander_entries,
         tutor_targets: tutor_target_ids,

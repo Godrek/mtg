@@ -1,7 +1,7 @@
 name: Web WASM probe
 on:
   push:
-    branches: ["web-port/m0", "web-port/m1"]
+    branches: ["web-port/m0", "web-port/m1", "web-port/m2"]
   pull_request:
     branches: ["mainline"]
     paths: ["web/**", "src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/web-probe.yml"]
@@ -42,8 +42,9 @@ jobs:
           done
           node web/test-browser.mjs
           node web/test-play.mjs
+          node web/test-m2.mjs
       - uses: actions/upload-artifact@v4
         with:
-          name: mtg-web-m1
+          name: mtg-web-m2
           path: web/dist/
           if-no-files-found: error

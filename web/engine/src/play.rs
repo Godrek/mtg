@@ -5,6 +5,8 @@ use mtg_gto::{
     session::{self, App},
 };
 use serde::Serialize;
+mod decks;
+mod saves;
 use wasm_bindgen::prelude::*;
 
 #[derive(Serialize)]

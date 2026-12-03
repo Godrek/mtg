@@ -138,7 +138,7 @@ const MAX_ACTIONS: u32 = 10_000;
 
 impl App {
     pub fn new(state: GameState, db: CardDatabase) -> Self {
-        let cached_actions = legal_actions(&state);
+        let cached_actions = if state.game_over { Vec::new() } else { legal_actions(&state) };
         let mut zone_cursors = HashMap::new();
         for &z in ZONE_ORDER {
             zone_cursors.insert(z, 0);

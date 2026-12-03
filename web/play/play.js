@@ -1,6 +1,57 @@
 const $ = id => document.getElementById(id);
 let worker = null, state = null, selected = null, filter = false, pending = false;
 let serial = 0, timer, ready = false;
+const SAVE_KEY="mtg-goldfish-save-v1", DRAFT_KEY="mtg-goldfish-deck-v1";
+let coverage=null, checkedDraft=null, storageAvailable=true;
+function readLocal(key) {
+  try { return localStorage.getItem(key); }
+  catch(e) { storageAvailable=false; return null; }
+}
+function writeLocal(key,value) {
+  try { localStorage.setItem(key,value); storageAvailable=true; return true; }
+  catch(e) { $("save-status").textContent="Could not write local storage: "+String(e); return false; }
+}
+function removeLocal(key) {
+  try { localStorage.removeItem(key); return true; }
+  catch(e) { $("save-status").textContent="Could not delete save: "+String(e); return false; }
+}
+function draft() {return {name:$("deck-name").value.trim(),contents:$("deck-text").value};}
+function draftKey() {return JSON.stringify(draft());}
+function invalidateCoverage() {
+  coverage=null;checkedDraft=null;
+  $("coverage").replaceChildren(text("p","Deck changed. Check coverage before playing.","muted"));
+  disableControls();
+}
+function renderCoverage(report) {
+  coverage=report;checkedDraft=draftKey();
+  const root=$("coverage");
+  root.replaceChildren(text("p",report.mainboard+" mainboard + "+report.commanders+" commander · "+report.modeled+" modeled · "+report.partial+" partial · "+report.missing+" missing","coverage-summary"));
+  root.append(text("p",report.playable?"Deck can be played. Coverage is a heuristic, not a full rules guarantee.":"Deck cannot be played yet.",report.playable?"coverage-ok":"coverage-error"));
+  for(const [entries,cls] of [[report.errors,"coverage-error"],[report.warnings,"coverage-warning"]]){
+    if(!entries.length)continue;
+    const ul=text("ul","","coverage-list "+cls);
+    for(const e of entries.slice(0,100))ul.append(text("li",e));
+    if(entries.length>100)ul.append(text("li",(entries.length-100)+" more messages"));
+    root.append(ul);
+  }
+  const details=document.createElement("details");
+  details.append(text("summary","Card-by-card coverage ("+report.entries.length+" rows)"));
+  const wrap=text("div","","coverage-table-wrap"), table=text("table","","coverage-table"), head=document.createElement("thead"), hr=document.createElement("tr");
+  for(const h of ["Card","Qty","Section","Coverage"])hr.append(text("th",h));
+  head.append(hr);table.append(head);
+  const body=document.createElement("tbody");
+  for(const row of report.entries.slice(0,300)){
+    const tr=document.createElement("tr");
+    for(const v of [row.name,row.quantity,row.section,row.coverage])tr.append(text("td",v));
+    body.append(tr);
+  }
+  table.append(body);wrap.append(table);details.append(wrap);
+  if(report.entries.length>300)details.append(text("p","Showing first 300 rows.","muted"));
+  root.append(details);
+}
+function canReplace() {return !state || !ready || state.finished || !state.log.length || confirm("Discard the current game and continue?");}
+function saveNotice(message){$("save-status").textContent=message;}
+
 const zoneKeys = { opponent:"opponent_battlefield", battlefield:"battlefield", hand:"hand", command:"command", graveyard:"graveyard", exile:"exile" };
 const readable = s => s.replace(/([a-z])([A-Z])/g,"$1 $2");
 const text = (tag,value,cls) => {
@@ -13,6 +64,13 @@ function status(message,kind="ready"){ $("status").textContent=message; $("statu
 function disableControls() {
   $("new-game").disabled = pending;
   $("deck").disabled = pending;
+  $("inspect-deck").disabled=pending||!ready||!$("deck-text").value.trim();
+  $("start-custom").disabled=pending||!ready||!coverage?.playable||checkedDraft!==draftKey();
+  $("deck-name").disabled=pending;$("deck-text").disabled=pending;$("deck-file").disabled=pending;
+  const hasSave=readLocal(SAVE_KEY)!==null;
+  $("save-game").disabled=pending||!ready||!state||!storageAvailable;
+  $("load-game").disabled=pending||!ready||!hasSave;
+  $("delete-save").disabled=pending||!hasSave;
   $("undo").disabled = pending || !state?.can_undo;
   $("pass").disabled = pending || !state?.actions.some(a=>a.kind==="pass");
   $("end-turn").disabled = pending || !state?.actions.some(a=>a.kind==="end_turn");
@@ -32,14 +90,30 @@ function connect() {
   w.onmessage = ({data})=>{
     if(w!==worker || data.id!==serial) return;
     clearTimeout(timer); pending=false;
-    if(!data.ok){fail(data.error);return;}
+    if(!data.ok){
+      if(data.fatal){fail(data.error);return;}
+      status(data.error,"fail");
+      if(data.type==="load"||data.type==="save")saveNotice(data.error);
+      if(data.type==="inspect"||data.type==="custom")$("coverage").replaceChildren(text("p",data.error,"coverage-error"));
+      disableControls();return;
+    }
     ready=true;
+    if(data.type==="inspect"){renderCoverage(data.report);status("Coverage checked.");disableControls();return;}
+    if(data.type==="save"){
+      if(writeLocal(SAVE_KEY,data.save))saveNotice("Saved in this browser. Loading restores this position.");
+      status("Ready");disableControls();return;
+    }
+    if(data.type==="custom"){
+      writeLocal(DRAFT_KEY,JSON.stringify(draft()));
+      $("import-panel").open=false;
+    }
+    if(data.type==="load")saveNotice("Saved game restored. Undo history starts here.");
     if(data.view){
       state=data.view;
       if(!allCards().some(c=>c.id===selected)){selected=null;filter=false;}
       render();
       status(state.finished?state.outcome:"Ready");
-    } else {status("Choose a preset and start a game.");}
+    } else {status("Choose a preset, import a deck or resume a saved game.");}
     disableControls();
   };
   w.onerror = event=>{if(w===worker) fail(event.message || "Worker failed");};
@@ -147,4 +221,44 @@ $("all-actions").onclick=()=>{filter=false;renderActions();};
 $("selected-actions").onclick=()=>{filter=true;renderActions();};
 $("clear-selection").onclick=()=>{selected=null;filter=false;render();};
 $("show-actions").onclick=()=>{$("actions-title").scrollIntoView({block:"start",behavior:"smooth"});};
+$("deck-name").oninput=invalidateCoverage;
+$("deck-text").oninput=invalidateCoverage;
+$("deck-file").onchange=async()=>{
+  const f=$("deck-file").files?.[0];
+  if(!f)return;
+  if(f.size>128*1024){$("coverage").replaceChildren(text("p","File exceeds 128 KiB.","coverage-error"));return;}
+  try{
+    const contents=await f.text();
+    if(pending)return;
+    $("deck-text").value=contents;$("deck-name").value=f.name.replace(/\.txt$/i,"").slice(0,200);
+    invalidateCoverage();
+  }catch(e){$("coverage").replaceChildren(text("p",String(e),"coverage-error"));}
+  finally{$("deck-file").value="";}
+};
+$("inspect-deck").onclick=()=>send("inspect",draft());
+$("start-custom").onclick=()=>{
+  if(!coverage?.playable||checkedDraft!==draftKey()||!canReplace())return;
+  selected=null;filter=false;send("custom",draft());
+};
+$("save-game").onclick=()=>{
+  if(readLocal(SAVE_KEY)!==null&&!confirm("Replace the existing saved game?"))return;
+  send("save");
+};
+$("load-game").onclick=()=>{
+  const save=readLocal(SAVE_KEY);
+  if(save===null||!canReplace())return;
+  selected=null;filter=false;send("load",{save});
+};
+$("delete-save").onclick=()=>{
+  if(confirm("Delete the saved game from this browser?")&&removeLocal(SAVE_KEY))saveNotice("Saved game deleted.");
+  disableControls();
+};
+try {
+  const savedDraft=JSON.parse(readLocal(DRAFT_KEY)||"null");
+  if(savedDraft && typeof savedDraft.name==="string" && typeof savedDraft.contents==="string"){
+    $("deck-name").value=savedDraft.name;$("deck-text").value=savedDraft.contents;
+  }
+} catch(e) { /* Invalid draft is ignored; game saves remain separate. */ }
+if(!storageAvailable)saveNotice("Local storage is unavailable in this browser.");
+else if(readLocal(SAVE_KEY)!==null)saveNotice("Saved game available. Resume whenever you are ready.");
 send("init");
