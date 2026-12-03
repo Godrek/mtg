@@ -1,0 +1,46 @@
+name: Web WASM probe
+on:
+  push:
+    branches: ["web-port/m0"]
+  pull_request:
+    branches: ["mainline"]
+    paths: ["web/**", "src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/web-probe.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  browser-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup target add wasm32-unknown-unknown
+      - name: Existing native regression suite
+        run: cargo test --locked
+      - name: Native probe test
+        run: cargo test --manifest-path web/engine/Cargo.toml
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --locked
+      - name: Build browser bundle
+        run: bash web/build.sh
+      - name: Install browser test tools
+        working-directory: web
+        run: |
+          npm install --no-save --no-package-lock playwright
+          npx playwright install --with-deps chromium
+      - name: Browser smoke test
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory web/dist &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for i in {1..20}; do
+            if curl -fsS http://127.0.0.1:8765/ >/dev/null; then break; fi
+            sleep 1
+          done
+          node web/test-browser.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mtg-web-m0
+          path: web/dist/
+          if-no-files-found: error
