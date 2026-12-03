@@ -1,4 +1,6 @@
-//! M0 only: exercise the existing engine from a browser Web Worker.
+//! Browser bindings and compatibility probe for the existing Rust engine.
+mod play;
+pub use play::WebSession;
 use mtg_gto::{
     action::{legal_actions, Action},
     card::{sample, ZoneType},

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Commander Goldfish</title>
+  <link rel="stylesheet" href="./play.css">
+</head>
+<body>
+  <header class="topbar">
+    <div><h1>Commander <span>Goldfish</span></h1><p class="sub">Solitaire · Rust rules engine</p></div>
+    <div class="deck-controls"><label for="deck">Deck</label>
+      <select id="deck">
+        <option value="kinnan">Kinnan, Bonder Prodigy</option>
+        <option value="ashcoat">Ashcoat of the Shadow Swarm</option>
+        <option value="brimaz">Brimaz, King of Oreskos</option>
+        <option value="flubs">Flubs, the Fool</option>
+        <option value="thrun">Thrun</option>
+      </select>
+      <button id="new-game" class="primary" disabled>New game</button>
+    </div>
+  </header>
+  <div id="status" role="status" data-state="pending">Loading rules engine…</div>
+  <main id="game" hidden>
+    <section class="scoreboard" aria-label="Game status">
+      <div><small>You</small><strong id="life">40</strong></div>
+      <div><small>Opponent</small><strong id="opp-life">40</strong></div>
+      <div class="phase"><small id="turn">Turn 1</small><strong id="phase">Mulligan</strong><small id="priority"></small></div>
+      <div><small>Mana</small><strong id="mana">—</strong><small id="land-plays"></small></div>
+      <div><small>Library</small><strong id="library">0</strong><small id="tax"></small></div>
+    </section>
+    <div class="table-layout">
+      <div class="board">
+        <section class="zone opponent"><div class="zone-title"><h2>Opponent</h2><span id="opponent-count"></span></div><div id="opponent" class="cards"></div></section>
+        <section class="zone"><div class="zone-title"><h2>Battlefield</h2><span id="battlefield-count"></span></div><div id="battlefield" class="cards"></div></section>
+        <section class="zone hand"><div class="zone-title"><h2>Hand</h2><span id="hand-count"></span></div><div id="hand" class="cards"></div></section>
+        <section class="zone compact"><div class="zone-title"><h2>Command zone</h2><span id="command-count"></span></div><div id="command" class="cards"></div></section>
+        <details class="zone"><summary>Stack <span id="stack-count"></span></summary><ol id="stack" reversed></ol></details>
+        <details class="zone"><summary>Graveyard <span id="graveyard-count"></span></summary><div id="graveyard" class="cards"></div></details>
+        <details class="zone"><summary>Exile <span id="exile-count"></span></summary><div id="exile" class="cards"></div></details>
+      </div>
+      <aside class="inspector">
+        <section class="panel">
+          <div class="zone-title"><h2>Card inspector</h2><button id="clear-selection" class="quiet" hidden>Clear</button></div>
+          <div id="card-detail"><p class="muted">Tap a card to inspect it and filter its legal actions.</p></div>
+        </section>
+        <section class="panel action-panel" aria-labelledby="actions-title">
+          <div class="zone-title"><h2 id="actions-title">Legal actions</h2><span id="action-count"></span></div>
+          <div class="filters"><button id="all-actions" aria-pressed="true">All</button><button id="selected-actions" aria-pressed="false" disabled>Selected card</button></div>
+          <div id="actions"></div>
+        </section>
+        <details class="panel" open><summary>Action log</summary><ol id="log"></ol></details>
+      </aside>
+    </div>
+    <footer class="toolbar">
+      <button id="undo" disabled>↶ Undo</button>
+      <button id="show-actions">Actions</button>
+      <button id="pass" class="primary" disabled>Pass priority</button>
+      <button id="end-turn" disabled>End turn</button>
+    </footer>
+  </main>
+  <footer class="bottom"><a href="./probe.html">Engine diagnostics</a><span>Preset decks · no save or import yet</span></footer>
+  <script type="module" src="./play.js"></script>
+</body>
+</html>

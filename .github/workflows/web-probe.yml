@@ -1,7 +1,7 @@
 name: Web WASM probe
 on:
   push:
-    branches: ["web-port/m0"]
+    branches: ["web-port/m0", "web-port/m1"]
   pull_request:
     branches: ["mainline"]
     paths: ["web/**", "src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/web-probe.yml"]
@@ -17,7 +17,9 @@ jobs:
       - name: Rust toolchain
         run: rustup target add wasm32-unknown-unknown
       - name: Existing native regression suite
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo build --locked --features tui --bin tui --bin tui_snapshot
       - name: Native probe test
         run: cargo test --manifest-path web/engine/Cargo.toml
       - name: Install wasm-pack
@@ -39,8 +41,9 @@ jobs:
             sleep 1
           done
           node web/test-browser.mjs
+          node web/test-play.mjs
       - uses: actions/upload-artifact@v4
         with:
-          name: mtg-web-m0
+          name: mtg-web-m1
           path: web/dist/
           if-no-files-found: error

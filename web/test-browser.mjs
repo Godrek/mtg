@@ -6,7 +6,7 @@ try {
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", error => errors.push(String(error)));
-  await page.goto(process.env.PROBE_URL ?? "http://127.0.0.1:8765/");
+  await page.goto(process.env.PROBE_URL ?? "http://127.0.0.1:8765/probe.html");
   async function check() {
     await page.waitForFunction(() => document.querySelector("#status").dataset.state !== "pending", { timeout: 40000 });
     const status = await page.locator("#status").getAttribute("data-state");

@@ -17,5 +17,6 @@ pub mod strategy;
 pub mod simulation;
 pub mod info_set;
 pub mod solver;
+pub mod session;
 #[cfg(feature = "tui")]
 pub mod tui;

@@ -1,45 +1,51 @@
-# M0 — Browser compatibility probe
+# MTG Commander Goldfish — browser port
 
-This is deliberately not a playable UI. It verifies that the existing Rust
-library can be used unchanged from a browser, including random shuffling, legal
-action enumeration, applying keep-hand actions in a real Kinnan Commander game,
-and playing a Forest in a separate deterministic rules fixture.
+M1 is the preset-deck goldfish player. The Rust rules engine remains authoritative:
+the shared session module drives both the existing TUI and the WebAssembly
+wrapper. Browser JavaScript renders cards, zones and engine-provided actions.
+The worker owns game state; commands include a revision to reject stale actions.
 
-## Build and test
+## Build
 
-Install Rust, Node.js, Python 3 and wasm-pack, then run from the repository root:
+Install Rust, Node.js, Python 3 and wasm-pack, then from the repository root:
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo test --locked
+cargo build --locked --features tui --bin tui --bin tui_snapshot
 cargo test --manifest-path web/engine/Cargo.toml
 bash web/build.sh
 python3 -m http.server 8765 --bind 127.0.0.1 --directory web/dist
 ```
 
-Open http://127.0.0.1:8765/ in a browser. The probe must show PASS.
-For automated Chromium testing, in a separate shell:
+Open http://127.0.0.1:8765/ for the player; /probe.html is the retained M0
+diagnostic. To run browser tests from another shell:
 
 ```sh
 cd web
 npm install --no-save --no-package-lock playwright
 npx playwright install chromium
 node test-browser.mjs
+node test-play.mjs
 ```
 
-The standalone wrapper leaves the root Cargo manifest and lockfile unchanged.
-Its own temporary lockfile is generated during the probe; pin and commit the
-resolved web lockfile before M1. Rayon and native-only modules are not called.
-No game saves, card API requests or personal data are involved.
+## Playing
 
-## Private ChatGPT Sites deployment gate
+Select a preset and New game. Keep or mulligan. Tap a card for its rules text
+and relevant legal choices; use All to access global actions, targets, combat
+sets, and ordering choices. Use Pass priority, End turn (when legal), and Undo.
+The opponent uses the same passive strategy as the terminal player.
+All targets and combinations are selected from the engine's legal actions.
+The existing 20-turn/10,000-action session limits remain. Undo restores the
+prior game state and action count, not the global random generator's future
+sequence. Card visuals are rendered from bundled card definitions; no external
+image requests, deck importing, save storage, or solvers in M1.
 
-Publish only the built contents of `web/dist/` into a new **private** site,
-not a public site or GitHub Pages. Verify owner-only access, load the probe
-from its actual hosted URL in a signed-in browser, and verify that it passes
-twice (including on iPhone). Confirm the WASM binary is served with
-`application/wasm`, the module worker starts, and the hosting CSP permits WASM.
+## Deployment gate
 
-The CI artifact is a build of public repository code, not a deployed site.
-A green CI run is not proof of hosting compatibility. Do not proceed to M1
-until actual private deployment and the hosted smoke test are confirmed.
+Use the successful `mtg-web-m1` CI artifact (the contents of `web/dist/`) to
+update the existing private Site, keeping its audience owner-only and URL
+unchanged. Do not substitute the M0 diagnostic for the playable entry point.
+Verify actual play in ChatGPT on iPhone, then separately retest external Safari
+(the previous HTTP 500 is not established as an application failure).
+The local browser test is not a private hosting or physical iPhone test.
