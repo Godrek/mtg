@@ -96,3 +96,19 @@ The existing snapshot format remains version 1.
 M3 deployment: use the successful `mtg-web-m3` artifact and retain the
 private Site audience and URL. Verify actual iPhone behavior and artwork
 availability separately from CI.
+
+## M3 UI follow-up — unfolded phone
+
+The main table is constrained to the dynamic viewport. It uses a compact score
+bar, opponent lane, battlefield with adjacent command zone, hand and a fixed-in-layout
+bottom toolbar. Dense zones scroll horizontally within their own lanes; the document
+does not scroll. Actions opens a dialog containing all legal actions. Tapping a card
+opens its inspector with card-specific actions; executing an action returns to the table.
+Menu contains presets, deck imports, saves, file transfer, image toggle and diagnostics.
+Stack, graveyard, exile and the log open via compact zone buttons. Dialog bodies can
+scroll as needed. Rules, saves and artwork pipeline are unchanged.
+
+CI runs the existing gameplay/import/art tests plus `node web/test-duo.mjs`, testing
+951x669 and phone-sized viewports. Use the successful `mtg-web-m3-ui` build for the
+existing private Site; confirm the actual physical phone layout after deployment.
+M4 and M5 are deferred under issue #69.

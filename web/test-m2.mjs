@@ -11,8 +11,10 @@ try {
   const ready=()=>page.waitForFunction(()=>document.querySelector("#status").dataset.state==="ready"&&!document.querySelector("#new-game").disabled);
   const game=page.locator("#game");
   const deck="Commander\n1 Thrun, the Last Troll\nMainboard\n99 Forest";
+  const menu=()=>page.locator("#show-menu").click();
   async function clickAction(locator){
     const revision=Number(await game.getAttribute("data-revision"));
+    if(await locator.evaluate(el=>!!el.closest("#actions-dialog")) && !await page.locator("#actions-dialog").isVisible())await page.locator("#show-actions").click();
     await locator.click();
     await page.waitForFunction(r=>Number(document.querySelector("#game").dataset.revision)===r+1&&document.querySelector("#status").dataset.state==="ready",revision);
   }
@@ -30,7 +32,7 @@ try {
       log:document.querySelector("#log").textContent,
     }));
   }
-  await page.goto(url);await ready();
+  await page.goto(url);await ready();await menu();
   await page.locator("#import-panel summary").click();
   await page.locator("#deck-text").fill("Commander\n1 Fake commander\nMainboard\n99 Fake land");
   await page.locator("#inspect-deck").click();await ready();
@@ -52,17 +54,17 @@ try {
   assert.equal(await game.getAttribute("data-phase"),"Mulligan");
   assert.equal(await page.locator("#hand .card").count(),7);
   assert.equal(await page.locator("#command .card").count(),1);
-  await clickAction(page.locator(".action.keep").first());
-  for(let i=0;i<24 && !await page.locator(".action.land").count();i++){
+  await clickAction(page.locator("#actions .action.keep").first());
+  for(let i=0;i<24 && !await page.locator("#actions .action.land").count();i++){
     await clickAction(page.locator("#pass"));
   }
-  await clickAction(page.locator(".action.land").first());
+  await clickAction(page.locator("#actions .action.land").first());
   assert.equal(await page.locator("#battlefield .card").count(),1);
   const before=await position();
-  await page.locator("#save-game").click();await ready();
+  await menu();await page.locator("#save-game").click();await ready();
   assert.match(await page.locator("#save-status").innerText(),/Saved in this browser/);
   assert.equal(await page.evaluate(()=>typeof localStorage.getItem("mtg-goldfish-save-v1")),"string");
-  await page.reload();await ready();
+  await page.reload();await ready();await menu();
   assert.equal(await page.locator("#deck-text").inputValue(),deck);
   await page.locator("#load-game").click();await ready();
   assert.deepEqual(await position(),before);
@@ -73,7 +75,7 @@ try {
   else await clickAction(page.locator("#end-turn"));
   const continued=await position();
   await page.evaluate(()=>localStorage.setItem("mtg-goldfish-save-v1","not JSON"));
-  await page.locator("#load-game").click();
+  await menu();await page.locator("#load-game").click();
   await page.waitForFunction(()=>document.querySelector("#status").dataset.state==="fail");
   assert.match(await page.locator("#save-status").innerText(),/Invalid save/);
   assert.deepEqual(await position(),continued);

@@ -9,8 +9,46 @@
 </head>
 <body>
   <header class="topbar">
-    <div><h1>Commander <span>Goldfish</span></h1><p class="sub">Solitaire · Rust rules engine</p></div>
-    <div class="deck-controls"><label for="deck">Deck</label>
+    <h1>Commander <span>Goldfish</span></h1>
+    <div id="status" role="status" data-state="pending">Loading rules engine…</div>
+  </header>
+  <section id="welcome" class="welcome">
+    <h2>Ready to goldfish?</h2>
+    <p class="muted">Open Menu to start a deck or resume a saved game.</p>
+    <button id="welcome-menu" class="primary">Open menu</button>
+  </section>
+  <main id="game" hidden>
+    <section id="scoreboard" class="scoreboard" aria-label="Game status">
+      <div><small>You</small><strong id="life">40</strong></div>
+      <div><small>Opponent</small><strong id="opp-life">40</strong></div>
+      <div class="phase"><small id="turn">Turn 1</small><strong id="phase">Mulligan</strong><small id="priority"></small></div>
+      <div><small>Mana</small><strong id="mana">—</strong><small id="land-plays"></small></div>
+      <div><small>Library</small><strong id="library">0</strong><small id="tax"></small></div>
+    </section>
+    <div class="board">
+      <section class="zone opponent" id="opponent-zone"><div class="zone-title"><h2>Opponent</h2><span id="opponent-count"></span></div><div id="opponent" class="cards"></div></section>
+      <section class="zone battlefield" id="battlefield-zone"><div class="zone-title"><h2>Battlefield</h2><span id="battlefield-count"></span></div><div id="battlefield" class="cards"></div></section>
+      <section class="zone command" id="command-zone"><div class="zone-title"><h2>Command</h2><span id="command-count"></span></div><div id="command" class="cards"></div></section>
+      <section class="zone hand" id="hand-zone"><div class="zone-title"><h2>Hand</h2><span id="hand-count"></span></div><div id="hand" class="cards"></div></section>
+    </div>
+    <nav class="zone-bar" aria-label="Other game zones">
+      <button data-zone-dialog="stack" id="open-stack">Stack <span id="stack-count">0</span></button>
+      <button data-zone-dialog="graveyard" id="open-graveyard">Graveyard <span id="graveyard-count">0</span></button>
+      <button data-zone-dialog="exile" id="open-exile">Exile <span id="exile-count">0</span></button>
+      <button data-zone-dialog="log" id="open-log">Log</button>
+    </nav>
+  </main>
+  <footer class="toolbar" aria-label="Game controls">
+    <button id="show-menu">Menu</button>
+    <button id="undo" disabled>Undo</button>
+    <button id="show-actions" disabled>Actions <span id="toolbar-action-count"></span></button>
+    <button id="pass" class="primary" disabled>Pass priority</button>
+    <button id="end-turn" disabled>End turn</button>
+  </footer>
+  <dialog id="menu-dialog" aria-labelledby="menu-title">
+    <header class="dialog-header"><h2 id="menu-title">Menu</h2><button type="button" data-close="menu-dialog" aria-label="Close menu">Close</button></header>
+    <div class="dialog-body menu-body">
+      <section class="panel"><h2>Preset deck</h2><div class="deck-controls"><label for="deck">Deck</label>
       <select id="deck">
         <option value="kinnan">Kinnan, Bonder Prodigy</option>
         <option value="ashcoat">Ashcoat of the Shadow Swarm</option>
@@ -19,11 +57,8 @@
         <option value="thrun">Thrun</option>
       </select>
       <button id="new-game" class="primary" disabled>New game</button>
-    </div>
-  </header>
-  <div class="display-controls"><label><input id="art-toggle" type="checkbox" checked> Card images</label><span class="muted">Scans via Scryfall, when bundled</span></div>
-  <div id="status" role="status" data-state="pending">Loading rules engine…</div>
-  <section class="m2-controls" aria-label="Decks and saves">
+    </div></section>
+      <section class="m2-controls" aria-label="Decks and saves">
     <details class="panel" id="import-panel">
       <summary>Import custom deck</summary>
       <div class="import-fields">
@@ -43,45 +78,30 @@
       <p id="save-status" class="muted" role="status">One slot on this browser. Undo history resets when loading.</p>
     </div>
   </section>
-  <main id="game" hidden>
-    <section id="scoreboard" class="scoreboard" aria-label="Game status">
-      <div><small>You</small><strong id="life">40</strong></div>
-      <div><small>Opponent</small><strong id="opp-life">40</strong></div>
-      <div class="phase"><small id="turn">Turn 1</small><strong id="phase">Mulligan</strong><small id="priority"></small></div>
-      <div><small>Mana</small><strong id="mana">—</strong><small id="land-plays"></small></div>
-      <div><small>Library</small><strong id="library">0</strong><small id="tax"></small></div>
-    </section>
-    <div class="table-layout">
-      <div class="board">
-        <section class="zone opponent"><div class="zone-title"><h2>Opponent</h2><span id="opponent-count"></span></div><div id="opponent" class="cards"></div></section>
-        <section class="zone"><div class="zone-title"><h2>Battlefield</h2><span id="battlefield-count"></span></div><div id="battlefield" class="cards"></div></section>
-        <section class="zone hand"><div class="zone-title"><h2>Hand</h2><span id="hand-count"></span></div><div id="hand" class="cards"></div></section>
-        <section class="zone compact"><div class="zone-title"><h2>Command zone</h2><span id="command-count"></span></div><div id="command" class="cards"></div></section>
-        <details class="zone"><summary>Stack <span id="stack-count"></span></summary><ol id="stack" reversed></ol></details>
-        <details class="zone"><summary>Graveyard <span id="graveyard-count"></span></summary><div id="graveyard" class="cards"></div></details>
-        <details class="zone"><summary>Exile <span id="exile-count"></span></summary><div id="exile" class="cards"></div></details>
-      </div>
-      <aside class="inspector">
-        <section class="panel">
-          <div class="zone-title"><h2>Card inspector</h2><button id="back-board" class="quiet">Table</button><button id="clear-selection" class="quiet" hidden>Clear</button></div>
-          <div id="card-detail"><p class="muted">Tap a card to inspect it and filter its legal actions.</p></div>
-        </section>
-        <section class="panel action-panel" aria-labelledby="actions-title">
-          <div class="zone-title"><h2 id="actions-title">Legal actions</h2><span id="action-count"></span></div>
-          <div class="filters"><button id="all-actions" aria-pressed="true">All</button><button id="selected-actions" aria-pressed="false" disabled>Selected card</button></div>
-          <div id="actions"></div>
-        </section>
-        <details class="panel" open><summary>Action log</summary><ol id="log"></ol></details>
-      </aside>
+      <section class="panel"><h2>Display</h2><div class="display-controls"><label><input id="art-toggle" type="checkbox" checked> Card images</label><span class="muted">Scans via Scryfall, when bundled</span></div></section>
+      <p class="muted"><a href="./probe.html">Engine diagnostics</a> · Local saves · Portable export</p>
     </div>
-    <footer class="toolbar">
-      <button id="undo" disabled>↶ Undo</button>
-      <button id="show-board">Table</button><button id="show-actions">Actions</button>
-      <button id="pass" class="primary" disabled>Pass priority</button>
-      <button id="end-turn" disabled>End turn</button>
-    </footer>
-  </main>
-  <footer class="bottom"><a href="./probe.html">Engine diagnostics</a><span>Preset or custom decks · local saves · portable export</span></footer>
+  </dialog>
+  <dialog id="actions-dialog" aria-labelledby="actions-title">
+    <header class="dialog-header"><h2 id="actions-title">Legal actions <span id="action-count"></span></h2><button type="button" data-close="actions-dialog" aria-label="Close actions">Close</button></header>
+    <div class="dialog-body"><div id="actions" class="action-list"></div></div>
+  </dialog>
+  <dialog id="card-dialog" aria-labelledby="card-title">
+    <header class="dialog-header"><h2 id="card-title">Card inspector</h2><button type="button" data-close="card-dialog" aria-label="Close card inspector">Close</button></header>
+    <div class="dialog-body card-dialog-body">
+      <div id="card-detail"></div>
+      <section class="card-action-section"><h2>Legal actions for this card</h2><div id="card-actions" class="action-list"></div></section>
+    </div>
+  </dialog>
+  <dialog id="zone-dialog" aria-labelledby="zone-dialog-title">
+    <header class="dialog-header"><h2 id="zone-dialog-title">Zone</h2><button type="button" data-close="zone-dialog" aria-label="Close zone">Close</button></header>
+    <div class="dialog-body">
+      <section data-zone-content="stack" hidden><ol id="stack" reversed></ol></section>
+      <section data-zone-content="graveyard" hidden><div id="graveyard" class="cards zone-popup-cards"></div></section>
+      <section data-zone-content="exile" hidden><div id="exile" class="cards zone-popup-cards"></div></section>
+      <section data-zone-content="log" hidden><ol id="log"></ol></section>
+    </div>
+  </dialog>
   <script type="module" src="./play.js"></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 import { loadArt, cardArt } from "./art.js";
 const $ = id => document.getElementById(id);
-let worker = null, state = null, selected = null, filter = false, pending = false;
+let worker = null, state = null, selected = null, pending = false;
 let serial = 0, timer, ready = false;
 const SAVE_KEY="mtg-goldfish-save-v1", DRAFT_KEY="mtg-goldfish-deck-v1";
 let coverage=null, checkedDraft=null, storageAvailable=true;
@@ -55,6 +55,21 @@ function canReplace() {return !state || !ready || state.finished || !state.log.l
 function saveNotice(message){$("save-status").textContent=message;}
 
 const zoneKeys = { opponent:"opponent_battlefield", battlefield:"battlefield", hand:"hand", command:"command", graveyard:"graveyard", exile:"exile" };
+const dialogIds=["menu-dialog","actions-dialog","card-dialog","zone-dialog"];
+function closeDialogs(){
+  for(const id of dialogIds){if($(id).open)$(id).close();}
+}
+function openDialog(id){
+  for(const other of dialogIds){if(other!==id&&$(other).open)$(other).close();}
+  if(!$(id).open)$(id).showModal();
+}
+function openZone(zone){
+  const names={stack:"Stack",graveyard:"Graveyard",exile:"Exile",log:"Action log"};
+  if(!names[zone]||!state)return;
+  $("zone-dialog-title").textContent=names[zone];
+  for(const el of document.querySelectorAll("[data-zone-content]"))el.hidden=el.dataset.zoneContent!==zone;
+  openDialog("zone-dialog");
+}
 const readable = s => s.replace(/([a-z])([A-Z])/g,"$1 $2");
 const text = (tag,value,cls) => {
   const el = document.createElement(tag);
@@ -78,7 +93,8 @@ function disableControls() {
   $("undo").disabled = pending || !state?.can_undo;
   $("pass").disabled = pending || !state?.actions.some(a=>a.kind==="pass");
   $("end-turn").disabled = pending || !state?.actions.some(a=>a.kind==="end_turn");
-  for(const el of $("actions").querySelectorAll("button")) el.disabled=pending;
+  $("show-actions").disabled=pending||!ready||!state;
+  for(const el of document.querySelectorAll("#actions button,#card-actions button")) el.disabled=pending;
 }
 function fail(message) {
   clearTimeout(timer); pending=false; ready=false;
@@ -120,8 +136,9 @@ function connect() {
     }
     if(data.type==="load")saveNotice("Saved game restored. Undo history starts here.");
     if(data.view){
+      if(["new","custom","load"].includes(data.type))closeDialogs();
       state=data.view;
-      if(!allCards().some(c=>c.id===selected)){selected=null;filter=false;}
+      if(!allCards().some(c=>c.id===selected)){selected=null;}
       render();
       status(state.finished?state.outcome:"Ready");
     } else {status("Choose a preset, import a deck or resume a saved game.");}
@@ -142,12 +159,10 @@ function send(type, data={}) {
 }
 function allCards(){return state?Object.values(zoneKeys).flatMap(key=>state[key]):[];}
 function selectCard(id) {
-  selected=selected===id?null:id;
-  filter=selected!==null;
-  render();
-  if(selected!==null && matchMedia("(max-width: 800px)").matches) {
-    $("card-detail").parentElement.scrollIntoView({block:"start",behavior:"smooth"});
-  }
+  if(!state||!allCards().some(c=>c.id===id))return;
+  selected=id;
+  renderCardDetail();
+  openDialog("card-dialog");
 }
 function cardButton(c,zone){
   const b=document.createElement("button");
@@ -155,7 +170,7 @@ function cardButton(c,zone){
   b.className="card"+(c.kind.includes("Land")?" land":c.kind.includes("Artifact")?" artifact":"")+(c.tapped?" tapped":"")+(state.actions.some(a=>a.objects.includes(c.id))?" legal":"");
   b.dataset.objectId=String(c.id);
   b.dataset.zone=zone;
-  b.setAttribute("aria-pressed",String(selected===c.id));
+  b.setAttribute("aria-haspopup","dialog");
   b.setAttribute("aria-label",c.name+" #"+c.id+(c.tapped?", tapped":""));
   b.append(text("span",c.name,"card-name"),text("span",c.kind+(c.token?" · Token":""),"card-kind"));
   const image=artEnabled?cardArt(c):null;
@@ -172,7 +187,10 @@ function cardButton(c,zone){
 function renderZone(id,key){
   const cs=state[key], el=$(id);
   $(id+"-count").textContent=String(cs.length);
+  const left=el.scrollLeft;
   el.replaceChildren(...(cs.length?cs.map(c=>cardButton(c,id)):[text("p","Empty","empty")]));
+  el.scrollLeft=left;
+  $(id+"-zone")?.classList.toggle("empty-zone",!cs.length);
 }
 function renderList(id,items,empty){
   $(id).replaceChildren(...(items.length?items.map(s=>text("li",s)):[text("li",empty,"muted")]));
@@ -180,22 +198,25 @@ function renderList(id,items,empty){
 function apply(a){
   if(!a||pending||!ready)return;
   if(a.kind==="concede"&&!confirm("Concede this game?"))return;
+  closeDialogs();
+  selected=null;
   send("apply",{revision:state.revision,action:a.id});
 }
-function renderActions(){
-  const cs=state.actions.filter(a=>!filter||selected===null||a.objects.includes(selected));
-  $("action-count").textContent=cs.length+" / "+state.actions.length;
-  $("all-actions").setAttribute("aria-pressed",String(!filter));
-  $("selected-actions").setAttribute("aria-pressed",String(filter));
-  $("selected-actions").disabled=selected===null;
-  $("actions").replaceChildren(...(cs.length?cs.map(a=>{
+function renderActionList(root, actions, empty) {
+  root.replaceChildren(...(actions.length?actions.map(a=>{
     const b=text("button",a.label,"action "+a.kind);
     b.type="button";b.dataset.kind=a.kind;b.dataset.actionId=String(a.id);b.disabled=pending;
     b.onclick=()=>apply(a);return b;
-  }):[text("p",state.finished?state.outcome:filter?"No actions for this card. Choose All for other options.":"No player actions available.","muted")]));
+  }):[text("p",empty,"muted")]));
+}
+function renderActions(){
+  $("action-count").textContent="("+state.actions.length+")";
+  $("toolbar-action-count").textContent=state.actions.length;
+  renderActionList($("actions"),state.actions,state.finished?state.outcome:"No player actions available.");
 }
 function render(){
   if(!state)return;
+  $("welcome").hidden=true;
   $("game").hidden=false;
   $("game").dataset.revision=String(state.revision);
   $("game").dataset.phase=state.phase;
@@ -212,8 +233,11 @@ function render(){
   $("stack-count").textContent=state.stack.length;
   renderList("stack",state.stack.slice().reverse(),"Empty");
   renderList("log",state.log,"No actions yet");
+  renderActions();renderCardDetail();disableControls();
+}
+function renderCardDetail(){
+  if(!state)return;
   const c=allCards().find(c=>c.id===selected);
-  $("clear-selection").hidden=!c;
   $("card-detail").replaceChildren(...(c?[
     text("p",c.name,"detail-name"),
     text("p",c.kind+" · "+(c.cost||"No mana cost")+" · #"+c.id,"detail-meta"),
@@ -221,21 +245,24 @@ function render(){
     text("p",[c.stats,c.tapped?"Tapped":"",c.sick?"Summoning sick":"",c.damage?c.damage+" damage":"",c.counters?c.counters+" net counters":"",c.loyalty!==null?c.loyalty+" loyalty":"",c.attached_to!==null?"Attached to #"+c.attached_to:""].filter(Boolean).join(" · "),"detail-meta")
   ]:[text("p","Tap a card to inspect it and filter its legal actions.","muted")]));
   if(c&&artEnabled){const image=cardArt(c,true);if(image)$("card-detail").prepend(image);}
-  renderActions();disableControls();
+  renderActionList($("card-actions"),c?state.actions.filter(a=>a.objects.includes(c.id)):[],state.finished?state.outcome:"No legal actions for this card.");
 }
 $("new-game").onclick=()=>{
   if(state && ready && !state.finished && state.log.length && !confirm("Discard the current game and start over?"))return;
-  selected=null;filter=false;
+  selected=null;
   send("new",{deck:$("deck").value});
 };
 $("undo").onclick=()=>{if(state?.can_undo)send("undo",{revision:state.revision});};
 $("pass").onclick=()=>apply(state?.actions.find(a=>a.kind==="pass"));
 $("end-turn").onclick=()=>apply(state?.actions.find(a=>a.kind==="end_turn"));
-$("all-actions").onclick=()=>{filter=false;renderActions();};
-$("selected-actions").onclick=()=>{filter=true;renderActions();};
-$("clear-selection").onclick=()=>{selected=null;filter=false;render();};
-$("show-board").onclick=$("back-board").onclick=()=>{$("battlefield").scrollIntoView({block:"center",behavior:"smooth"});};
-$("show-actions").onclick=()=>{$("actions-title").scrollIntoView({block:"start",behavior:"smooth"});};
+$("show-menu").onclick=$("welcome-menu").onclick=()=>openDialog("menu-dialog");
+$("show-actions").onclick=()=>{if(state)openDialog("actions-dialog");};
+for(const b of document.querySelectorAll("[data-zone-dialog]"))b.onclick=()=>openZone(b.dataset.zoneDialog);
+for(const b of document.querySelectorAll("[data-close]"))b.onclick=()=>$(b.dataset.close).close();
+for(const id of dialogIds){
+  const dialog=$(id);
+  dialog.addEventListener("click",event=>{if(event.target===dialog)dialog.close();});
+}
 $("deck-name").oninput=invalidateCoverage;
 $("deck-text").oninput=invalidateCoverage;
 $("deck-file").onchange=async()=>{
@@ -253,7 +280,7 @@ $("deck-file").onchange=async()=>{
 $("inspect-deck").onclick=()=>send("inspect",draft());
 $("start-custom").onclick=()=>{
   if(!coverage?.playable||checkedDraft!==draftKey()||!canReplace())return;
-  selected=null;filter=false;send("custom",draft());
+  selected=null;send("custom",draft());
 };
 $("save-game").onclick=()=>{
   if(readLocal(SAVE_KEY)!==null&&!confirm("Replace the existing saved game?"))return;
@@ -262,7 +289,7 @@ $("save-game").onclick=()=>{
 $("load-game").onclick=()=>{
   const save=readLocal(SAVE_KEY);
   if(save===null||!canReplace())return;
-  selected=null;filter=false;send("load",{save});
+  selected=null;send("load",{save});
 };
 $("delete-save").onclick=()=>{
   if(confirm("Delete the saved game from this browser?")&&removeLocal(SAVE_KEY))saveNotice("Saved game deleted.");
@@ -285,7 +312,7 @@ $("save-file").onchange=async()=>{
   try{
     const save=await file.text();
     if(pending||!ready||!canReplace())return;
-    selected=null;filter=false;send("load",{save});
+    selected=null;send("load",{save});
   }catch(e){saveNotice("Could not read save: "+String(e));}
 };
 artEnabled=readLocal("mtg-goldfish-art")!=="off";
