@@ -23,7 +23,7 @@ try{
   assert.equal(await page.locator(".card-art").count(),0);
   await page.locator("#art-toggle").check();
   await page.locator("#command .card-art").waitFor();
-  assert.equal(await page.locator("#hand .cards").evaluate(el=>el.scrollWidth>el.clientWidth),true);
+  assert.equal(await page.locator("#hand.cards").evaluate(el=>el.scrollWidth>el.clientWidth),true);
   assert.equal(await page.locator(".toolbar").evaluate(el=>getComputedStyle(el).position),"fixed");
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   const position=()=>page.evaluate(()=>({
