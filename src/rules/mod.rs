@@ -17,7 +17,7 @@ use crate::game::{GameState, Phase, PlayerIndex, StackEntry, StackSource};
 use crate::mana::Color;
 
 // Public API re-exports
-pub use mana::{total_cost_reduction, apply_cost_reduction, auto_tap_lands, spell_cost_reduction, total_cost_increase};
+pub use mana::{total_cost_reduction, apply_cost_reduction, auto_tap_lands, spell_cost_reduction, total_cost_increase, can_auto_pay, spell_payment_cost, action_payment_cost};
 pub use sba::check_state_based_actions;
 pub use triggers::fire_triggers;
 pub use setup::{setup_game, setup_game_seeded, setup_commander_game, setup_commander_game_seeded, setup_commander_game_with_partners, set_tutor_targets, reshuffle_opening_hand, validate_commander_deck, validate_commander_deck_with_partner};
@@ -134,22 +134,8 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             let def = db.get(inst.card_def_id).unwrap().clone();
             let is_creature = def.is_creature();
 
-            // Pay mana cost (with cost reduction, spell keywords, and tax effects)
-            let card_def_id = {
-                state.objects[&obj_id].card_def_id
-            };
-            if let Some(ref cost) = def.mana_cost {
-                let reduction = mana::total_cost_reduction(state, player, is_creature);
-                let spell_reduction = mana::spell_cost_reduction(state, player, card_def_id);
-                let tax = mana::total_cost_increase(state, player, is_creature);
-                let mut reduced_cost = mana::apply_cost_reduction(cost, reduction + spell_reduction);
-                reduced_cost.generic += tax;
-                // First, auto-tap lands to generate mana if pool is insufficient
-                mana::auto_tap_lands(state, player, &reduced_cost);
-                // Then pay from pool — if payment fails, abort the cast
-                if !state.players[player].mana_pool.pay(&reduced_cost) {
-                    return;
-                }
+            if let Some(cost) = mana::spell_payment_cost(state, player, obj_id, false) {
+                if !mana::pay_with_auto_tap(state, player, &cost, None) {return;}
             }
 
             // Move to stack
@@ -186,6 +172,13 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             let obj_id = *object_id;
             let idx = *ability_index;
             let player = state.priority_player;
+
+            // Only controlled, untapped sources with legal tap timing can produce mana.
+            if !state.battlefield.contains(&obj_id) { return; }
+            let Some(inst) = state.objects.get(&obj_id) else { return; };
+            if inst.controller != player || inst.tapped { return; }
+            if state.card_db().get(inst.card_def_id).is_some_and(|d|d.is_creature())
+                && inst.summoning_sick && !state.has_keyword(obj_id, KeywordAbility::Haste) { return; }
 
             // Read mana ability and source properties in one borrow scope
             let (ma, source_is_nonland, source_is_swamp) = {
@@ -271,8 +264,8 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
 
             if let Some(ability) = ability {
                 // Pay mana cost
-                mana::auto_tap_lands(state, player, &ability.cost);
-                if !state.players[player].mana_pool.pay(&ability.cost) {
+                let excluded=if ability.requires_tap {Some(obj_id)} else {None};
+                if !mana::pay_with_auto_tap(state, player, &ability.cost, excluded) {
                     return;
                 }
 
@@ -423,21 +416,8 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             // Determine if this is the partner commander (separate tax tracking)
             let is_partner = state.players[player].partner_commander_object_id == Some(obj_id);
 
-            // Pay mana cost with commander tax (and cost reduction)
-            if let Some(ref cost) = def.mana_cost {
-                let tax = if is_partner {
-                    state.players[player].partner_commander_tax
-                } else {
-                    state.players[player].commander_tax
-                };
-                let reduction = mana::total_cost_reduction(state, player, is_creature);
-                let mut taxed_cost = cost.clone();
-                taxed_cost.generic += tax * 2;
-                let final_cost = mana::apply_cost_reduction(&taxed_cost, reduction);
-                mana::auto_tap_lands(state, player, &final_cost);
-                if !state.players[player].mana_pool.pay(&final_cost) {
-                    return;
-                }
+            if let Some(cost) = mana::spell_payment_cost(state, player, obj_id, true) {
+                if !mana::pay_with_auto_tap(state, player, &cost, None) {return;}
             }
 
             // Increment commander tax for next cast (separate tracking per partner)
@@ -487,8 +467,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                 def.equip_cost.clone()
             };
             if let Some(cost) = equip_cost {
-                mana::auto_tap_lands(state, player, &cost);
-                if !state.players[player].mana_pool.pay(&cost) {
+                if !mana::pay_with_auto_tap(state, player, &cost, None) {
                     return;
                 }
             }
@@ -574,8 +553,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                 if let Some(ref fb_cost) = def.flashback_cost {
                     let reduction = mana::total_cost_reduction(state, player, is_creature);
                     let reduced_cost = mana::apply_cost_reduction(fb_cost, reduction);
-                    mana::auto_tap_lands(state, player, &reduced_cost);
-                    if !state.players[player].mana_pool.pay(&reduced_cost) {
+                    if !mana::pay_with_auto_tap(state, player, &reduced_cost, None) {
                         return;
                     }
                 }
@@ -584,8 +562,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                 if let Some(ref cost) = def.mana_cost {
                     let reduction = mana::total_cost_reduction(state, player, is_creature);
                     let reduced_cost = mana::apply_cost_reduction(cost, reduction);
-                    mana::auto_tap_lands(state, player, &reduced_cost);
-                    if !state.players[player].mana_pool.pay(&reduced_cost) {
+                    if !mana::pay_with_auto_tap(state, player, &reduced_cost, None) {
                         return;
                     }
                 }

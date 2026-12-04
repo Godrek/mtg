@@ -245,7 +245,18 @@ function renderCardDetail(){
     text("p",[c.stats,c.tapped?"Tapped":"",c.sick?"Summoning sick":"",c.damage?c.damage+" damage":"",c.counters?c.counters+" net counters":"",c.loyalty!==null?c.loyalty+" loyalty":"",c.attached_to!==null?"Attached to #"+c.attached_to:""].filter(Boolean).join(" · "),"detail-meta")
   ]:[text("p","Tap a card to inspect it and filter its legal actions.","muted")]));
   if(c&&artEnabled){const image=cardArt(c,true);if(image)$("card-detail").prepend(image);}
-  renderActionList($("card-actions"),c?state.actions.filter(a=>a.objects.includes(c.id)):[],state.finished?state.outcome:"No legal actions for this card.");
+  const actions=c?state.actions.filter(a=>a.objects.includes(c.id)):[];
+  let empty=state.finished?state.outcome:"No legal actions for this card.";
+  if(c && !state.finished && !actions.length && state.command.some(card=>card.id===c.id)){
+    if(state.phase==="Mulligan"){
+      empty="Keep or mulligan your opening hand first using Actions.";
+    }else if(!["PreCombatMain","PostCombatMain"].includes(state.phase)||state.active_player!==0||state.priority_player!==0||state.stack.length){
+      empty="Normally cast your commander during your main phase, with an empty stack and your priority. Pass priority to continue; leave your mana sources untapped.";
+    }else{
+      empty="No affordable commander cast available. Check required colors and commander tax.";
+    }
+  }
+  renderActionList($("card-actions"),actions,empty);
 }
 $("new-game").onclick=()=>{
   if(state && ready && !state.finished && state.log.length && !confirm("Discard the current game and start over?"))return;

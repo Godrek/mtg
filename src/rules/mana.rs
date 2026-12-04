@@ -164,299 +164,201 @@ pub fn apply_cost_reduction(cost: &crate::mana::ManaCost, reduction: u32) -> cra
     reduced
 }
 
-/// A tap decision: which permanent to tap and what mana it produces.
-enum TapDecision {
-    Color(ObjectId, crate::mana::Color),
-    Colorless(ObjectId, u32),
+/// A single source can be tapped only once, choosing one of its modeled outputs.
+#[derive(Clone)]
+struct Source {
+    id: ObjectId,
+    outputs: Vec<crate::mana::ManaPool>,
 }
 
-/// Compute a "constraint score" for a mana source: lower = more constrained.
-/// More constrained sources should be tapped first (for their specific color)
-/// so that flexible sources remain available for other requirements.
-fn constraint_score(abilities: &[ManaAbility]) -> u32 {
-    let mut colors_possible = std::collections::HashSet::new();
-    let mut has_any = false;
-    for ma in abilities {
-        match ma {
-            ManaAbility::TapForColor(c) => {
-                colors_possible.insert(*c);
-            }
-            ManaAbility::TapForChoice(colors) => {
-                for c in colors {
-                    colors_possible.insert(*c);
-                }
-            }
-            ManaAbility::TapForAny => {
-                has_any = true;
-            }
-            ManaAbility::TapForLegendaryColors => {
-                // Conditional — treat as flexible since it depends on board state
-                has_any = true;
-            }
-            ManaAbility::TapForColorless | ManaAbility::TapForColorlessAmount(_) => {}
-        }
-    }
-    if has_any {
-        100 // Very flexible — tap last
-    } else if colors_possible.is_empty() {
-        50 // Colorless only — moderately flexible
-    } else {
-        colors_possible.len() as u32 // 1 = single color, 2 = dual, etc.
-    }
+struct PaymentPlan {
+    pool: crate::mana::ManaPool,
+    tapped: Vec<ObjectId>,
 }
 
-/// Auto-tap mana sources (lands, artifacts, creatures) to pay a mana cost.
-///
-/// Uses a most-constrained-first strategy:
-/// 1. Sort all mana sources by constraint score (single-color first, then dual, then any)
-/// 2. Tap sources for colored requirements first, preferring single-color sources
-/// 3. Tap remaining sources for generic requirements, preferring colorless-only sources
-/// 4. Handle TapForAny by producing the actually needed color
-/// 5. Handle TapForChoice by choosing the most needed color
-/// 6. Apply Kinnan-style mana bonuses for nonland sources
-///
-/// Two-phase approach: collect tap decisions (read-only), then apply them (mutate).
-pub fn auto_tap_lands(
-    state: &mut GameState,
-    player: PlayerIndex,
-    cost: &crate::mana::ManaCost,
-) {
-    let mut decisions: Vec<TapDecision> = Vec::new();
-
-    // Pre-compute legendary colors for Mox Amber (needs immutable borrow)
-    let leg_colors = legendary_colors(state, player);
-
-    // Phase 1: Collect tap decisions (immutable borrow)
-    {
-        let db = state.card_db();
-        let sources = state.untapped_mana_sources(player);
-
-        // Build a list of (object_id, mana_abilities, is_land, constraint_score)
-        struct SourceInfo {
-            id: ObjectId,
-            abilities: Vec<ManaAbility>,
-            score: u32,
+fn source_options(state: &GameState, player: PlayerIndex, excluded: Option<ObjectId>) -> Vec<Source> {
+    use crate::card::KeywordAbility;
+    use crate::mana::ManaPool;
+    let db = state.card_db();
+    let legendary = legendary_colors(state, player);
+    let nonland_bonus = super::triggers::mana_from_nonland_bonus_count(state, player);
+    let swamp_bonus = super::triggers::mana_from_swamp_bonus_count(state, player);
+    let mut sources = Vec::new();
+    for id in state.untapped_mana_sources(player) {
+        if Some(id) == excluded { continue; }
+        let inst = &state.objects[&id];
+        let Some(def) = db.get(inst.card_def_id) else { continue; };
+        if def.is_creature() && inst.summoning_sick && !state.has_keyword(id, KeywordAbility::Haste) {
+            continue;
         }
-
-        let mut source_infos: Vec<SourceInfo> = sources
-            .iter()
-            .filter_map(|&id| {
-                let inst = state.objects.get(&id)?;
-                let def = db.get(inst.card_def_id)?;
-                Some(SourceInfo {
-                    id,
-                    abilities: def.mana_abilities.clone(),
-                    score: constraint_score(&def.mana_abilities),
-                })
-            })
-            .collect();
-
-        // Sort by constraint score: most constrained (lowest) first
-        source_infos.sort_by_key(|s| s.score);
-
-        let mut tapped_set = std::collections::HashSet::new();
-
-        // --- Pass 1: Pay colored costs ---
-        // For each color needed, find the most constrained source that can produce it.
-        for &color in &Color::ALL {
-            let needed = cost.color_amount(color);
-            let already_have = state.players[player].mana_pool.get(color);
-            if needed <= already_have {
-                continue;
-            }
-            let mut still_need = needed - already_have;
-
-            // First pass: prefer single-color sources that make exactly this color
-            for info in &source_infos {
-                if still_need == 0 {
-                    break;
-                }
-                if tapped_set.contains(&info.id) {
-                    continue;
-                }
-                // Only use the most constrained sources for colored costs
-                // (score == 1 means single-color, which is ideal for colored payment)
-                if info.score > 1 {
-                    continue;
-                }
-                let produces = info.abilities.iter().any(|ma| matches!(ma, ManaAbility::TapForColor(c) if *c == color));
-                if produces {
-                    decisions.push(TapDecision::Color(info.id, color));
-                    tapped_set.insert(info.id);
-                    still_need -= 1;
-                }
-            }
-
-            // Second pass: use multi-color / any sources if single-color wasn't enough
-            for info in &source_infos {
-                if still_need == 0 {
-                    break;
-                }
-                if tapped_set.contains(&info.id) {
-                    continue;
-                }
-                let produces_color = info.abilities.iter().any(|ma| match ma {
-                    ManaAbility::TapForColor(c) => *c == color,
-                    ManaAbility::TapForChoice(colors) => colors.contains(&color),
-                    ManaAbility::TapForAny => true,
-                    ManaAbility::TapForLegendaryColors => leg_colors.contains(&color),
-                    _ => false,
-                });
-                if produces_color {
-                    decisions.push(TapDecision::Color(info.id, color));
-                    tapped_set.insert(info.id);
-                    still_need -= 1;
+        let mut outputs = Vec::new();
+        for ability in &def.mana_abilities {
+            let colors: &[Color] = match ability {
+                ManaAbility::TapForColor(c) => std::slice::from_ref(c),
+                ManaAbility::TapForChoice(cs) => cs,
+                ManaAbility::TapForAny => &Color::ALL,
+                ManaAbility::TapForLegendaryColors => &legendary,
+                ManaAbility::TapForColorless | ManaAbility::TapForColorlessAmount(_) => &[],
+            };
+            if matches!(ability, ManaAbility::TapForColorless | ManaAbility::TapForColorlessAmount(_)) {
+                let mut pool = ManaPool::empty();
+                pool.colorless = match ability { ManaAbility::TapForColorlessAmount(n) => *n, _ => 1 };
+                outputs.push(pool);
+            } else {
+                for &color in colors {
+                    let mut pool = ManaPool::empty();
+                    pool.add_color(color, 1);
+                    outputs.push(pool);
                 }
             }
         }
+        for output in &mut outputs {
+            if !def.is_land() { output.colorless += nonland_bonus; }
+            if def.subtypes.iter().any(|s| s.0 == "Swamp") { output.black += swamp_bonus; }
+        }
+        outputs.retain(|p|p.total()>0);
+        let mut distinct = Vec::new();
+        for output in outputs { if !distinct.contains(&output) { distinct.push(output); } }
+        if !distinct.is_empty() { sources.push(Source { id, outputs:distinct }); }
+    }
+    // Preserve flexible sources when possible, deterministically.
+    sources.sort_by_key(|s|(s.outputs.len(),s.id));
+    sources
+}
 
-        // --- Pass 2: Pay generic costs ---
-        let colored_from_decisions: u32 = decisions.len() as u32;
-        // Count total mana already accounted for (pool + decisions)
-        let pool_total = state.players[player].mana_pool.total() + colored_from_decisions;
-        let colored_total: u32 = Color::ALL.iter().map(|&c| cost.color_amount(c)).sum();
-        let total_needed = colored_total + cost.generic;
+/// Find a complete payment, without mutating the game. For colored shortfalls
+/// search the most constrained color first, backtracking if flexible sources
+/// conflict. Once colors are covered, spend the existing pool and choose the
+/// largest useful generic outputs (colorless first). Bound pathological searches;
+/// manual mana activation remains available if the planner cannot find a plan.
+fn payment_plan(
+    state: &GameState, player: PlayerIndex, cost: &crate::mana::ManaCost, excluded: Option<ObjectId>,
+) -> Option<PaymentPlan> {
+    use crate::mana::ManaPool;
+    let initial = state.players[player].mana_pool.clone();
+    if initial.can_pay(cost) { return Some(PaymentPlan {pool:initial,tapped:vec![]}); }
+    let sources = source_options(state, player, excluded);
+    let mut used = vec![false; sources.len()];
+    let mut chosen = Vec::new();
+    let mut budget = 4096usize;
 
-        if pool_total < total_needed {
-            let mut still_need = total_needed.saturating_sub(pool_total);
+    fn search(
+        sources:&[Source], used:&mut [bool], chosen:&mut Vec<ObjectId>,
+        pool:&ManaPool, cost:&crate::mana::ManaCost, budget:&mut usize,
+    ) -> Option<PaymentPlan> {
+        if pool.can_pay(cost) { return Some(PaymentPlan {pool:pool.clone(),tapped:chosen.clone()}); }
+        if *budget==0 { return None; }
+        *budget-=1;
+        let total_needed = cost.generic.saturating_add(Color::ALL.iter().map(|&c|cost.color_amount(c)).sum());
+        let max_total = sources.iter().enumerate().filter(|(i,_)|!used[*i])
+            .map(|(_,s)|s.outputs.iter().map(|p|p.total()).max().unwrap_or(0))
+            .fold(pool.total(),u32::saturating_add);
+        if max_total < total_needed { return None; }
 
-            // Track remaining color needs for smart color choice
-            let _remaining_color_needs: [u32; 5] = [0; 5]; // future use
-
-            // Prefer colorless-only sources for generic costs (save colored for later)
-            // Sort remaining by: colorless-only first, then by constraint score desc
-            // (most flexible last = we keep them available)
-            let mut remaining: Vec<&SourceInfo> = source_infos
-                .iter()
-                .filter(|s| !tapped_set.contains(&s.id))
+        let mut constrained:Option<(Color,u32)> = None;
+        for color in Color::ALL {
+            let deficit=cost.color_amount(color).saturating_sub(pool.get(color));
+            if deficit==0 {continue;}
+            let capacity=sources.iter().enumerate().filter(|(i,_)|!used[*i])
+                .map(|(_,s)|s.outputs.iter().map(|p|p.get(color)).max().unwrap_or(0))
+                .fold(0u32,u32::saturating_add);
+            if capacity<deficit {return None;}
+            let slack=capacity-deficit;
+            if constrained.map_or(true,|(_,best)|slack<best) {constrained=Some((color,slack));}
+        }
+        if let Some((color,_))=constrained {
+            for (i,source) in sources.iter().enumerate() {
+                if used[i] {continue;}
+                for output in source.outputs.iter().filter(|p|p.get(color)>0) {
+                    used[i]=true;
+                    chosen.push(source.id);
+                    let next=pool.clone()+output.clone();
+                    let result=search(sources,used,chosen,&next,cost,budget);
+                    chosen.pop();
+                    used[i]=false;
+                    if result.is_some() {return result;}
+                    if *budget==0 {return None;}
+                }
+            }
+            None
+        } else {
+            // Colors already satisfied; only total mana matters now.
+            let mut remaining:Vec<_>=sources.iter().enumerate().filter(|(i,_)|!used[*i])
+                .filter_map(|(_,s)|s.outputs.iter().max_by_key(|p|(p.total(),p.colorless)).map(|p|(s.id,p)))
                 .collect();
-
-            // Partition: colorless-only sources first, then colored sources
-            // Within each group, sort by amount produced (descending) to minimize taps
-            remaining.sort_by_key(|s| {
-                let is_colorless_only = s.abilities.iter().all(|ma| {
-                    matches!(
-                        ma,
-                        ManaAbility::TapForColorless | ManaAbility::TapForColorlessAmount(_)
-                    )
-                });
-                let amount = mana_amount(&s.abilities);
-                if is_colorless_only {
-                    (0, std::cmp::Reverse(amount)) // colorless first, most mana first
-                } else {
-                    (1, std::cmp::Reverse(amount)) // colored later
-                }
-            });
-
-            for info in &remaining {
-                if still_need == 0 {
-                    break;
-                }
-                if tapped_set.contains(&info.id) {
-                    continue;
-                }
-
-                if let Some(ma) = info.abilities.first() {
-                    let produced = match ma {
-                        ManaAbility::TapForColor(c) => {
-                            decisions.push(TapDecision::Color(info.id, *c));
-                            1
-                        }
-                        ManaAbility::TapForColorless => {
-                            decisions.push(TapDecision::Colorless(info.id, 1));
-                            1
-                        }
-                        ManaAbility::TapForAny => {
-                            // For generic, produce colorless
-                            decisions.push(TapDecision::Colorless(info.id, 1));
-                            1
-                        }
-                        ManaAbility::TapForColorlessAmount(n) => {
-                            decisions.push(TapDecision::Colorless(info.id, *n));
-                            *n
-                        }
-                        ManaAbility::TapForChoice(colors) => {
-                            if let Some(&c) = colors.first() {
-                                decisions.push(TapDecision::Color(info.id, c));
-                            } else {
-                                decisions.push(TapDecision::Colorless(info.id, 1));
-                            }
-                            1
-                        }
-                        ManaAbility::TapForLegendaryColors => {
-                            if let Some(&c) = leg_colors.first() {
-                                decisions.push(TapDecision::Color(info.id, c));
-                                1
-                            } else {
-                                0 // No legendary creatures/planeswalkers — produces nothing
-                            }
-                        }
-                    };
-                    tapped_set.insert(info.id);
-                    still_need = still_need.saturating_sub(produced);
-                }
+            remaining.sort_by_key(|(id,p)|(p.colorless!=p.total(),std::cmp::Reverse(p.total()),std::cmp::Reverse(p.colorless),*id));
+            let mut next=pool.clone();
+            let mut tapped=chosen.clone();
+            for (id,output) in remaining {
+                if next.can_pay(cost) {break;}
+                next+=output.clone();
+                tapped.push(id);
             }
+            if next.can_pay(cost) {Some(PaymentPlan {pool:next,tapped})} else {None}
         }
     }
-
-    // Check for Kinnan-style mana bonus (nonland sources produce extra)
-    let bonus_count = super::triggers::mana_from_nonland_bonus_count(state, player);
-
-    // Phase 2: Apply decisions (mutable borrow)
-    for decision in &decisions {
-        match decision {
-            TapDecision::Color(source_id, color) => {
-                state.players[player].mana_pool.add_color(*color, 1);
-                if let Some(inst) = state.objects.get_mut(source_id) {
-                    inst.tapped = true;
-                }
-                // Apply Kinnan bonus for nonland sources
-                if bonus_count > 0 {
-                    let is_nonland = {
-                        let db = state.card_db();
-                        state
-                            .objects
-                            .get(source_id)
-                            .and_then(|inst| db.get(inst.card_def_id))
-                            .map_or(false, |def| !def.card_types.contains(&CardType::Land))
-                    };
-                    if is_nonland {
-                        // Add bonus colorless mana (simplified: any type → colorless)
-                        state.players[player].mana_pool.colorless += bonus_count;
-                    }
-                }
-            }
-            TapDecision::Colorless(source_id, amount) => {
-                state.players[player].mana_pool.colorless += amount;
-                if let Some(inst) = state.objects.get_mut(source_id) {
-                    inst.tapped = true;
-                }
-                // Apply Kinnan bonus for nonland sources
-                if bonus_count > 0 {
-                    let is_nonland = {
-                        let db = state.card_db();
-                        state
-                            .objects
-                            .get(source_id)
-                            .and_then(|inst| db.get(inst.card_def_id))
-                            .map_or(false, |def| !def.card_types.contains(&CardType::Land))
-                    };
-                    if is_nonland {
-                        state.players[player].mana_pool.colorless += bonus_count;
-                    }
-                }
-            }
-        }
-    }
+    search(&sources,&mut used,&mut chosen,&initial,cost,&mut budget)
 }
 
-/// How much total mana a source produces from its first ability.
-fn mana_amount(abilities: &[ManaAbility]) -> u32 {
-    abilities
-        .first()
-        .map(|ma| match ma {
-            ManaAbility::TapForColorlessAmount(n) => *n,
-            _ => 1,
-        })
-        .unwrap_or(0)
+/// The exact same planner is used for action enumeration and payment.
+pub fn can_auto_pay(state:&GameState,player:PlayerIndex,cost:&crate::mana::ManaCost,excluded:Option<ObjectId>)->bool {
+    payment_plan(state,player,cost,excluded).is_some()
+}
+
+fn apply_plan(state:&mut GameState,player:PlayerIndex,plan:PaymentPlan) {
+    state.players[player].mana_pool=plan.pool;
+    for id in plan.tapped {
+        if let Some(inst)=state.objects.get_mut(&id) {inst.tapped=true;}
+    }
+    state.invalidate_characteristics_cache();
+}
+
+/// Compatibility helper for callers that generate mana before paying.
+pub fn auto_tap_lands(state:&mut GameState,player:PlayerIndex,cost:&crate::mana::ManaCost) {
+    if let Some(plan)=payment_plan(state,player,cost,None) {apply_plan(state,player,plan);}
+}
+
+/// Pay atomically: if no complete plan exists, leave all mana and sources unchanged.
+pub(super) fn pay_with_auto_tap(
+    state:&mut GameState,player:PlayerIndex,cost:&crate::mana::ManaCost,excluded:Option<ObjectId>,
+)->bool {
+    let Some(mut plan)=payment_plan(state,player,cost,excluded) else {return false;};
+    if !plan.pool.pay(cost) {return false;}
+    apply_plan(state,player,plan);
+    true
+}
+
+/// Adjust a spell cost consistently for enumeration and execution.
+pub fn spell_payment_cost(state:&GameState,player:PlayerIndex,object_id:ObjectId,commander:bool)->Option<crate::mana::ManaCost> {
+    let inst=state.objects.get(&object_id)?;
+    let def=state.card_db().get(inst.card_def_id)?;
+    let mut cost=def.mana_cost.clone()?;
+    if commander {
+        let p=&state.players[player];
+        let tax=if p.partner_commander_object_id==Some(object_id) {p.partner_commander_tax} else {p.commander_tax};
+        cost.generic=cost.generic.saturating_add(tax.saturating_mul(2));
+    }
+    let reduction=total_cost_reduction(state,player,def.is_creature())+spell_cost_reduction(state,player,inst.card_def_id);
+    cost=apply_cost_reduction(&cost,reduction);
+    cost.generic=cost.generic.saturating_add(total_cost_increase(state,player,def.is_creature()));
+    Some(cost)
+}
+
+/// Effective cost of an enumerated action, for the browser's auto-pay label.
+pub fn action_payment_cost(state:&GameState,action:&crate::action::Action)->Option<crate::mana::ManaCost> {
+    use crate::action::Action;
+    let player=state.priority_player;
+    let definition=|id:&ObjectId|state.objects.get(id).and_then(|i|state.card_db().get(i.card_def_id));
+    match action {
+        Action::CastSpell {object_id,..}=>spell_payment_cost(state,player,*object_id,false),
+        Action::CastCommander {object_id,..}=>spell_payment_cost(state,player,*object_id,true),
+        Action::CastFromGraveyard {object_id,..}=>{
+            let def=definition(object_id)?;
+            let cost=def.flashback_cost.as_ref().or(def.mana_cost.as_ref())?;
+            Some(apply_cost_reduction(cost,total_cost_reduction(state,player,def.is_creature())))
+        }
+        Action::ActivateAbility {object_id,ability_index,..}=>Some(definition(object_id)?.activated_abilities.get(*ability_index)?.cost.clone()),
+        Action::Equip {equipment_id,..}=>definition(equipment_id)?.equip_cost.clone(),
+        _=>None,
+    }
 }

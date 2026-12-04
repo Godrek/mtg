@@ -186,6 +186,9 @@ fn action_view(state: &GameState, id: usize, action: &Action) -> ActionView {
         _ if !objects.is_empty() => format!("{} [#{}]", base, objects[0]),
         _ => base,
     };
+    let needs_auto_pay=mtg_gto::rules::action_payment_cost(state,action)
+        .is_some_and(|cost|!state.players[state.priority_player].mana_pool.can_pay(&cost));
+    let label=if needs_auto_pay {format!("Auto-pay & {}",label)} else {label};
     ActionView { id, label, kind: kind.into(), objects }
 }
 
@@ -288,6 +291,41 @@ mod tests {
             assert_eq!(game.app.state.players[1].library.len(), 92, "{}: opponent library", deck.key);
             assert!(view.actions.iter().any(|a|a.kind=="keep"), "{}: keep action", deck.key);
         }
+    }
+    #[test]
+    fn commander_auto_pay_uses_untapped_lands_and_undo_restores_them() {
+        let db=sample::build_sample_db();
+        let mut state=GameState::new_commander(2);
+        state.card_db=Some(Arc::new(db.clone()));
+        state.phase=Phase::Draw;
+        let commander=state.create_card_in_zone(sample::ids::FLUBS_THE_FOOL,0,ZoneType::Command);
+        state.players[0].commander_card_id=Some(sample::ids::FLUBS_THE_FOOL);
+        state.players[0].commander_object_id=Some(commander);
+        let sources=[
+            state.create_card_in_zone(sample::ids::TROPICAL_ISLAND,0,ZoneType::Battlefield),
+            state.create_card_in_zone(sample::ids::MOUNTAIN,0,ZoneType::Battlefield),
+            state.create_card_in_zone(sample::ids::FOREST,0,ZoneType::Battlefield),
+        ];
+        let spare=state.create_card_in_zone(sample::ids::PLAINS,0,ZoneType::Battlefield);
+        let mut game=WebSession {app:App::new(state,db),revision:0};
+        assert!(!game.game_view().actions.iter().any(|a|a.kind=="cast"&&a.objects.contains(&commander)));
+        let pass=game.game_view().actions.iter().find(|a|a.kind=="pass").unwrap().id;
+        game.apply_checked(0,pass).unwrap();
+        let view=game.game_view();
+        assert_eq!(view.phase,"PreCombatMain");
+        let cast=view.actions.iter().find(|a|a.kind=="cast"&&a.objects.contains(&commander)).expect("commander can be auto-paid");
+        assert!(cast.label.starts_with("Auto-pay & Cast commander"));
+        assert_eq!(game.app.state.players[0].mana_pool.total(),0);
+        game.apply_checked(view.revision,cast.id).unwrap();
+        assert!(game.app.state.players[0].command_zone.is_empty());
+        assert!(sources.iter().all(|id|game.app.state.objects[id].tapped));
+        assert!(!game.app.state.objects[&spare].tapped);
+        let revision=game.revision;
+        game.undo_checked(revision).unwrap();
+        assert!(game.app.state.players[0].command_zone.contains(&commander));
+        assert!(sources.iter().all(|id|!game.app.state.objects[id].tapped));
+        assert_eq!(game.app.state.players[0].mana_pool.total(),0);
+        assert!(game.game_view().actions.iter().any(|a|a.kind=="cast"&&a.objects.contains(&commander)));
     }
     #[test]
     fn exploration_updates_web_action_list_and_undo() {
