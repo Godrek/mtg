@@ -5402,3 +5402,60 @@ fn one_shot_land_permission_pays_existing_deficit_and_resets() {
     state.reset_land_plays(0);
     assert_eq!(state.land_plays_available(0), 1);
 }
+
+#[test]
+fn r1_resolution_suspends_across_nested_choices() {
+    use mtg_gto::{
+        card::{sample, ZoneType},
+        game::GameState,
+        mana::Color,
+        rules::decision::*,
+    };
+    let mut game = GameState::new(3);
+    game.card_db = Some(std::sync::Arc::new(sample::build_sample_db()));
+    let def = *game.card_db().cards.keys().min().unwrap();
+    let first = game.create_card_in_zone(def, 2, ZoneType::Hand);
+    let second = game.create_card_in_zone(def, 2, ZoneType::Hand);
+    let mut program = Program::fixture(1).unwrap();
+    program.body.extend(Program::fixture(2).unwrap().body);
+    program.body.extend(Program::fixture(3).unwrap().body);
+    let mut run = Execution::default();
+    run.start(&mut game, 0, 2, program).unwrap();
+    assert_eq!(
+        run.start(&mut game, 1, 2, Program::fixture(3).unwrap()),
+        Err(Error::Busy)
+    );
+    run.respond(&mut game, 1, 2, Answer::Mode(1)).unwrap();
+    let request = run.view(&game, 2).unwrap();
+    assert!(run.view(&game, 0).is_none());
+    assert_eq!(game.battlefield.len(), 1);
+    let token = &game.objects[&game.battlefield[0]];
+    let token_def = game.card_db().get(token.card_def_id).unwrap();
+    assert!(token.is_token && !token_def.is_creature());
+    assert_eq!(token_def.name, "Treasure");
+    let before = serde_json::to_value((&run, &game)).unwrap();
+    let answer = request.options[1].clone();
+    for (rev, player, choice, error) in [
+        (1, 2, answer.clone(), Error::Stale),
+        (2, 0, answer.clone(), Error::Unauthorized),
+        (2, 2, Answer::Mode(0), Error::Illegal),
+    ] {
+        assert_eq!(run.respond(&mut game, rev, player, choice), Err(error));
+        assert_eq!(before, serde_json::to_value((&run, &game)).unwrap());
+    }
+    let mut restored: Execution = serde_json::from_value(before[0].clone()).unwrap();
+    restored.respond(&mut game, 2, 2, answer).unwrap();
+    assert_eq!(game.players[2].hand, vec![first]);
+    assert_eq!(game.players[2].graveyard, vec![second]);
+    restored
+        .respond(&mut game, 3, 2, Answer::Mana(Color::Green))
+        .unwrap();
+    assert_eq!(game.players[2].mana_pool.green, 1);
+    assert!(restored.view(&game, 2).is_none());
+    let library = game.create_card_in_zone(def, 1, ZoneType::Library);
+    restored
+        .start(&mut game, 4, 1, Program::fixture(2).unwrap())
+        .unwrap();
+    assert_eq!(game.players[1].hand, vec![library]);
+    assert!(restored.view(&game, 1).is_none());
+}

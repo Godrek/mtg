@@ -18,7 +18,7 @@ struct Snapshot {
     action_log: Vec<String>,
 }
 
-fn encode(game: &WebSession) -> Result<String,String> {
+pub(super) fn encode(game: &WebSession) -> Result<String,String> {
     let state = &game.app.state;
     if state.combo_registry.is_some() { return Err("Combo registry saves are not supported in M2.".into()); }
     let base = sample::build_sample_db();
@@ -30,7 +30,7 @@ fn encode(game: &WebSession) -> Result<String,String> {
     Ok(encoded)
 }
 
-fn decode(raw: &str) -> Result<WebSession,String> {
+pub(super) fn decode(raw: &str) -> Result<WebSession,String> {
     if raw.len()>MAX_SAVE_BYTES { return Err("Save exceeds 2 MiB.".into()); }
     let snapshot:Snapshot=serde_json::from_str(raw).map_err(|e|format!("Invalid save: {}",e))?;
     if snapshot.version!=VERSION { return Err("Unsupported save version.".into()); }

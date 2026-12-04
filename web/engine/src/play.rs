@@ -6,6 +6,7 @@ use mtg_gto::{
 };
 use serde::Serialize;
 mod decks;
+mod decision;
 mod saves;
 use wasm_bindgen::prelude::*;
 

@@ -1,6 +1,6 @@
 use crate::card::TriggerCondition;
 use crate::events::GameEvent;
-use crate::game::{GameState, Phase, PlayerIndex};
+use crate::game::{GameState, Phase};
 
 /// Handle when priority is passed (may resolve stack or advance phase).
 pub(super) fn handle_priority_pass(state: &mut GameState) {

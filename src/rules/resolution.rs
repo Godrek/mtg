@@ -150,3 +150,80 @@ fn resolve_triggered_ability(
         super::effects::resolve_effect(state, &effect, controller, targets, Some(source_id));
     }
 }
+
+/// Lower the supported resolution effects into the opt-in decision interpreter.
+pub fn lower_decision_program(
+    id: u32,
+    effect: &crate::card::Effect,
+) -> Result<super::decision::Program, super::decision::Error> {
+    use super::decision::{
+        Artifact, CardOperation, ColorOperation, Error, Instruction, Mode, Program,
+    };
+    use crate::card::{
+        effects::{Condition, PredefinedToken},
+        Effect, TargetSpec,
+    };
+    fn lower(effect: &Effect, depth: usize, left: &mut usize) -> Result<Instruction, Error> {
+        if depth > 16 || *left == 0 {
+            return Err(Error::InvalidProgram);
+        }
+        *left -= 1;
+        Ok(match effect {
+            Effect::Modal {
+                choices,
+                choose_count: 1,
+            } if (1..=32).contains(&choices.len()) => {
+                let mut modes = Vec::new();
+                for (i, effect) in choices.iter().enumerate() {
+                    let op = lower(effect, depth + 1, left)?;
+                    let label = match &op {
+                        Instruction::Create(a) => format!("{a:?}"),
+                        _ => format!("Mode {}", i + 1),
+                    };
+                    modes.push(Mode {
+                        label,
+                        body: vec![op],
+                    });
+                }
+                Instruction::ChooseMode(modes)
+            }
+            Effect::Conditional {
+                condition: Condition::HandIsEmpty,
+                if_true,
+                if_false,
+            } => Instruction::IfHandEmpty {
+                empty: vec![lower(if_true, depth + 1, left)?],
+                otherwise: if_false
+                    .as_ref()
+                    .map(|e| lower(e, depth + 1, left))
+                    .transpose()?
+                    .into_iter()
+                    .collect(),
+            },
+            Effect::DrawCards { count: 1 } => Instruction::Draw,
+            Effect::DiscardCards {
+                count: 1,
+                target: TargetSpec::Controller,
+            } => Instruction::ChooseHandCard {
+                then: CardOperation::Discard,
+            },
+            Effect::CreatePredefinedToken {
+                token_type: PredefinedToken::Food,
+                count: 1,
+            } => Instruction::Create(Artifact::Food),
+            Effect::CreatePredefinedToken {
+                token_type: PredefinedToken::Treasure,
+                count: 1,
+            } => Instruction::Create(Artifact::Treasure),
+            Effect::AddManaOfAnyColor { amount: 1 } => Instruction::ChooseColor {
+                then: ColorOperation::AddMana { amount: 1 },
+            },
+            _ => return Err(Error::InvalidProgram),
+        })
+    }
+    let mut remaining = 256;
+    Ok(Program {
+        id,
+        body: vec![lower(effect, 0, &mut remaining)?],
+    })
+}

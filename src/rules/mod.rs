@@ -1,8 +1,10 @@
+pub mod decision;
 mod combat;
 mod effects;
 mod mana;
 mod phases;
 mod resolution;
+pub use resolution::lower_decision_program;
 mod sba;
 mod setup;
 mod tokens;
