@@ -11,7 +11,10 @@ pub(super) fn handle_priority_pass(state: &mut GameState) {
         state.consecutive_passes = 0;
 
         if !state.stack.is_empty() {
-            // Resolve top of stack
+            // CR 117.3b: the active player receives priority after resolution.
+            // Set the default before resolution so mandatory trigger-order
+            // choices can still assign priority to the appropriate controller.
+            state.priority_player = state.active_player;
             super::resolution::resolve_top_of_stack(state);
         } else {
             // Advance to next phase

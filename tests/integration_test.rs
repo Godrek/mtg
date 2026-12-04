@@ -5327,6 +5327,8 @@ fn exploration_grants_second_land_immediately_on_turn_one() {
     rules::apply_action(&mut state, &Action::PassPriority);
     rules::apply_action(&mut state, &Action::PassPriority);
     assert!(state.battlefield.contains(&exploration));
+    assert!(state.stack.is_empty());
+    assert_eq!(state.priority_player, state.active_player, "active player regains priority after resolution");
     assert_eq!(state.turn_number, 1);
     assert_eq!(state.land_plays_available(0), 1);
     assert_eq!(state.players[0].land_plays_remaining, 1);
