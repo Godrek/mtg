@@ -34,6 +34,34 @@ try {
       assert.ok(dimensions.handHeight>=44&&dimensions.commandHeight>=44&&dimensions.handCardBottom<=dimensions.handLaneBottom+1,JSON.stringify(dimensions));
     }
     await checkViewport();
+    // Simulate a retained iOS top inset while browser chrome expands/collapses.
+    // Chromium does not provide actual Safari safe-area environment values.
+    await page.evaluate(()=>document.documentElement.style.setProperty("--app-safe-top","40px"));
+    const topMetrics=()=>page.evaluate(()=>({
+      padding:parseFloat(getComputedStyle(document.body).paddingTop),
+      headerTop:document.querySelector(".topbar").getBoundingClientRect().top,
+      handHeight:document.querySelector("#hand .card").getBoundingClientRect().height,
+      footerBottom:document.querySelector(".toolbar").getBoundingClientRect().bottom,
+      height:innerHeight,
+      noScroll:document.documentElement.scrollHeight<=innerHeight
+    }));
+    const wide=viewport.width>=700&&viewport.width>viewport.height;
+    const initial=await topMetrics();
+    assert.equal(initial.padding,wide?0:40);
+    assert.ok(Math.abs(initial.headerTop-(wide?0:40))<=1,JSON.stringify(initial));
+    if(wide){
+      await page.setViewportSize({width:viewport.width,height:viewport.height-100});
+      const collapsed=await topMetrics();
+      assert.equal(collapsed.padding,0);
+      assert.ok(collapsed.headerTop<=1&&collapsed.footerBottom<=collapsed.height+1&&collapsed.noScroll,JSON.stringify(collapsed));
+      await page.setViewportSize(viewport);
+      const expanded=await topMetrics();
+      assert.equal(expanded.padding,0);
+      assert.ok(expanded.headerTop<=1&&expanded.footerBottom<=expanded.height+1&&expanded.noScroll,JSON.stringify(expanded));
+      assert.ok(expanded.handHeight>collapsed.handHeight+10,"Recovered height must increase usable card space");
+    }
+    await page.evaluate(()=>document.documentElement.style.removeProperty("--app-safe-top"));
+    await checkViewport();
     await click("#show-actions");assert.equal(await visible("#actions-dialog"),true);
     await click("#actions .action.keep");await ready();
     assert.equal(await visible("#actions-dialog"),false);
