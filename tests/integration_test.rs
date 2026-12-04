@@ -2135,14 +2135,17 @@ fn test_sba_recurrence_in_full_game_context() {
         "Elemental should be on the battlefield"
     );
 
-    // Player 1 casts Lightning Bolt targeting the Elemental
-    rules::apply_action(
-        &mut state,
-        &Action::CastSpell {
-            object_id: bolt,
-            targets: vec![Target::Object(elem_hand)],
-        },
-    );
+    // CR 117.3b: after the Elemental resolves, player 0 has priority.
+    // Pass once so player 1 can legally cast Lightning Bolt.
+    assert_eq!(state.priority_player, 0);
+    rules::apply_action(&mut state, &Action::PassPriority);
+    assert_eq!(state.priority_player, 1);
+    let cast_bolt = Action::CastSpell {
+        object_id: bolt,
+        targets: vec![Target::Object(elem_hand)],
+    };
+    assert!(legal_actions(&state).contains(&cast_bolt));
+    rules::apply_action(&mut state, &cast_bolt);
 
     let p0_life = state.players[0].life;
     let p1_life = state.players[1].life;
