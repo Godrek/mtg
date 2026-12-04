@@ -5,6 +5,15 @@ use crate::game::{GameState, PendingTrigger, PlayerIndex, StackEntry, StackSourc
 /// Check all permanents on the battlefield for triggered abilities matching
 /// the given condition, and queue any that trigger.
 pub(super) fn check_triggers(state: &mut GameState, condition: TriggerCondition, source_hint: Option<ObjectId>) {
+    check_triggers_filtered(state, condition, source_hint, None);
+}
+
+/// Controller-scoped events ("you play a land", "a land you control enters").
+pub(super) fn check_player_triggers(state: &mut GameState, condition: TriggerCondition, player: PlayerIndex) {
+    check_triggers_filtered(state, condition, None, Some(player));
+}
+
+fn check_triggers_filtered(state: &mut GameState, condition: TriggerCondition, source_hint: Option<ObjectId>, only_controller: Option<PlayerIndex>) {
     let triggers: Vec<PendingTrigger> = {
         let db = state.card_db();
         let mut found = Vec::new();
@@ -28,6 +37,7 @@ pub(super) fn check_triggers(state: &mut GameState, condition: TriggerCondition,
         };
 
         for (obj_id, controller) in objects_to_check {
+            if only_controller.is_some_and(|p|p != controller) { continue; }
             let inst = &state.objects[&obj_id];
             let def = match db.get(inst.card_def_id) {
                 Some(d) => d,

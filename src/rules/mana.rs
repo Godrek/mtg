@@ -169,11 +169,30 @@ pub fn apply_cost_reduction(cost: &crate::mana::ManaCost, reduction: u32) -> cra
 struct Source {
     id: ObjectId,
     outputs: Vec<crate::mana::ManaPool>,
+    sacrifice: bool,
 }
 
 struct PaymentPlan {
     pool: crate::mana::ManaPool,
     tapped: Vec<ObjectId>,
+}
+
+/// Treasure's tap and sacrifice are one mana ability, not a stack action.
+pub(super) fn is_treasure_source(state: &GameState, id: ObjectId) -> bool {
+    state.objects.get(&id).is_some_and(|inst| inst.is_token
+        && state.card_db().get(inst.card_def_id).is_some_and(|def|
+            def.is_artifact() && def.subtypes.iter().any(|s| s.0 == "Treasure")))
+}
+
+pub(super) fn consume_mana_source(state: &mut GameState, id: ObjectId) {
+    let sacrifice = is_treasure_source(state, id);
+    if let Some(inst) = state.objects.get_mut(&id) { inst.tapped = true; }
+    if sacrifice {
+        state.move_object(id, crate::card::ZoneType::Battlefield, crate::card::ZoneType::Graveyard);
+        state.refresh_continuous_effects();
+        state.refresh_replacement_effects();
+    }
+    state.invalidate_characteristics_cache();
 }
 
 fn source_options(state: &GameState, player: PlayerIndex, excluded: Option<ObjectId>) -> Vec<Source> {
@@ -219,10 +238,10 @@ fn source_options(state: &GameState, player: PlayerIndex, excluded: Option<Objec
         outputs.retain(|p|p.total()>0);
         let mut distinct = Vec::new();
         for output in outputs { if !distinct.contains(&output) { distinct.push(output); } }
-        if !distinct.is_empty() { sources.push(Source { id, outputs:distinct }); }
+        if !distinct.is_empty() { sources.push(Source { id, outputs:distinct, sacrifice:is_treasure_source(state,id) }); }
     }
     // Preserve flexible sources when possible, deterministically.
-    sources.sort_by_key(|s|(s.outputs.len(),s.id));
+    sources.sort_by_key(|s|(s.sacrifice,s.outputs.len(),s.id));
     sources
 }
 
@@ -284,12 +303,12 @@ fn payment_plan(
         } else {
             // Colors already satisfied; only total mana matters now.
             let mut remaining:Vec<_>=sources.iter().enumerate().filter(|(i,_)|!used[*i])
-                .filter_map(|(_,s)|s.outputs.iter().max_by_key(|p|(p.total(),p.colorless)).map(|p|(s.id,p)))
+                .filter_map(|(_,s)|s.outputs.iter().max_by_key(|p|(p.total(),p.colorless)).map(|p|(s.id,p,s.sacrifice)))
                 .collect();
-            remaining.sort_by_key(|(id,p)|(p.colorless!=p.total(),std::cmp::Reverse(p.total()),std::cmp::Reverse(p.colorless),*id));
+            remaining.sort_by_key(|(id,p,sacrifice)|(*sacrifice,p.colorless!=p.total(),std::cmp::Reverse(p.total()),std::cmp::Reverse(p.colorless),*id));
             let mut next=pool.clone();
             let mut tapped=chosen.clone();
-            for (id,output) in remaining {
+            for (id,output,_) in remaining {
                 if next.can_pay(cost) {break;}
                 next+=output.clone();
                 tapped.push(id);
@@ -308,7 +327,7 @@ pub fn can_auto_pay(state:&GameState,player:PlayerIndex,cost:&crate::mana::ManaC
 fn apply_plan(state:&mut GameState,player:PlayerIndex,plan:PaymentPlan) {
     state.players[player].mana_pool=plan.pool;
     for id in plan.tapped {
-        if let Some(inst)=state.objects.get_mut(&id) {inst.tapped=true;}
+        consume_mana_source(state, id);
     }
     state.invalidate_characteristics_cache();
 }

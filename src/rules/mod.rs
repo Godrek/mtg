@@ -96,9 +96,9 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             // Fire ETB triggers on the land itself (e.g., Mystic Sanctuary)
             let _ = triggers::fire_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
             // Fire landfall triggers on all permanents
-            triggers::check_triggers(state, TriggerCondition::ALandYouControlEnters, None);
+            triggers::check_player_triggers(state, TriggerCondition::ALandYouControlEnters, player);
             // Fire "whenever you play a land" triggers
-            triggers::check_triggers(state, TriggerCondition::YouPlayALand, None);
+            triggers::check_player_triggers(state, TriggerCondition::YouPlayALand, player);
             let _ = triggers::flush_triggers(state);
             state.consecutive_passes = 0;
         }
@@ -119,9 +119,9 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             // Fire ETB triggers on the land itself
             let _ = triggers::fire_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
             // Fire landfall triggers on all permanents
-            triggers::check_triggers(state, TriggerCondition::ALandYouControlEnters, None);
+            triggers::check_player_triggers(state, TriggerCondition::ALandYouControlEnters, player);
             // Fire "whenever you play a land" triggers
-            triggers::check_triggers(state, TriggerCondition::YouPlayALand, None);
+            triggers::check_player_triggers(state, TriggerCondition::YouPlayALand, player);
             let _ = triggers::flush_triggers(state);
             state.consecutive_passes = 0;
         }
@@ -192,6 +192,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                 )
             };
 
+            if ma.is_none() { return; }
             if let Some(ma) = ma {
                 match &ma {
                     ManaAbility::TapForColor(color) => {
@@ -239,10 +240,8 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                 }
             }
 
-            // Tap the permanent
-            if let Some(inst) = state.objects.get_mut(&obj_id) {
-                inst.tapped = true;
-            }
+            // Consume the chosen source; Treasure also sacrifices itself.
+            mana::consume_mana_source(state, obj_id);
         }
 
         Action::ActivateAbility {

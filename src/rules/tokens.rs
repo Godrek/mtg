@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use crate::card::{CardDef, CardType, TokenDef, TriggerCondition, ZoneType};
+use crate::card::{CardDef, CardType, ManaAbility, TokenDef, TriggerCondition, ZoneType};
+use crate::mana::Color;
 use crate::game::{GameState, PlayerIndex};
 
 /// Compute a stable CardId for a token type based on its properties.
@@ -40,15 +41,30 @@ fn token_card_id(token_def: &TokenDef) -> u64 {
 
 /// Convert a TokenDef into a CardDef suitable for the card database.
 fn token_to_card_def(token_def: &TokenDef, card_id: u64) -> CardDef {
+    // These predefined noncreature tokens use the legacy TokenDef's zero
+    // power/toughness fields only as placeholders, not creature statistics.
+    let artifact = token_def.power == 0 && token_def.toughness == 0
+        && matches!(token_def.name.as_str(), "Treasure" | "Food" | "Clue" | "Blood")
+        && token_def.subtypes.iter().any(|s|s.0 == token_def.name);
+    let treasure = artifact && token_def.name == "Treasure";
     CardDef {
         id: card_id,
         name: token_def.name.clone(),
-        card_types: vec![CardType::Creature],
+        card_types: vec![if artifact { CardType::Artifact } else { CardType::Creature }],
         subtypes: token_def.subtypes.clone(),
         keywords: token_def.keywords.clone(),
-        power: Some(token_def.power as i32),
-        toughness: Some(token_def.toughness as i32),
-        oracle_text: format!("{}/{} {} Token", token_def.power, token_def.toughness, token_def.name),
+        power: if artifact { None } else { Some(token_def.power as i32) },
+        toughness: if artifact { None } else { Some(token_def.toughness as i32) },
+        mana_abilities: if treasure {
+            Color::ALL.iter().copied().map(ManaAbility::TapForColor).collect()
+        } else { Vec::new() },
+        oracle_text: if treasure {
+            "{T}, Sacrifice this token: Add one mana of any color.".into()
+        } else if artifact {
+            format!("{} artifact token (activation not yet modeled)", token_def.name)
+        } else {
+            format!("{}/{} {} Token", token_def.power, token_def.toughness, token_def.name)
+        },
         ..Default::default()
     }
 }
@@ -114,8 +130,10 @@ pub(super) fn create_token(state: &mut GameState, token_def: &TokenDef, controll
 
     // Fire ETB triggers (self-ETB for the token, and watcher ETBs for other permanents)
     let _ = super::triggers::fire_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
-    // Fire "whenever a creature enters" watcher triggers on other permanents
-    super::triggers::check_triggers(state, TriggerCondition::ACreatureEnters, None);
+    // Noncreature artifact tokens do not trigger creature-entered abilities.
+    if state.is_creature(obj_id) {
+        super::triggers::check_triggers(state, TriggerCondition::ACreatureEnters, None);
+    }
     let _ = super::triggers::flush_triggers(state);
 }
 

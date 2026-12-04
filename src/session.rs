@@ -490,7 +490,11 @@ pub fn format_action_short(state: &GameState, action: &Action, db: &CardDatabase
                 .and_then(|d| d.mana_abilities.get(*ability_index))
                 .map(|ma| format!("{:?}", ma))
                 .unwrap_or_else(|| "?".into());
-            format!("Tap: {} ({})", name, mana_desc)
+            if inst.is_token && db.get(inst.card_def_id).is_some_and(|d|d.is_artifact() && d.subtypes.iter().any(|s|s.0 == "Treasure")) {
+                format!("Sacrifice {} ({})", name, mana_desc)
+            } else {
+                format!("Tap: {} ({})", name, mana_desc)
+            }
         }
         Action::ActivateAbility { object_id, ability_index, targets } => {
             let name = card_name(state, *object_id, db);

@@ -6408,7 +6408,7 @@ pub fn build_sample_db() -> CardDatabase {
     // Tireless Provisioner {2}{G}
     // Creature — Elf Scout 3/2
     // Landfall — create a Treasure token or a Food token.
-    // Simplified: Landfall → create Treasure
+    // Simplified: Landfall → create Treasure; Food choice is not yet modeled.
     db.insert(CardDef {
         id: ids::TIRELESS_PROVISIONER,
         name: "Tireless Provisioner".into(),
