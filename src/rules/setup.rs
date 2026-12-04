@@ -347,7 +347,7 @@ pub fn reshuffle_opening_hand(state: &mut GameState) {
         state.players[player].library.shuffle(&mut rng);
 
         // Reset per-player state
-        state.players[player].land_plays_remaining = 1;
+        state.reset_land_plays(player);
         state.players[player].mana_pool.drain();
         state.players[player].has_drawn_for_turn = false;
         state.players[player].mulligan_count = 0;

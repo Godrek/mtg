@@ -212,7 +212,7 @@ impl WebSession {
             revision: self.revision, turn: state.turn_number, phase: format!("{:?}",state.phase),
             active_player: state.active_player, priority_player: state.priority_player,
             life: p.life, opponent_life: state.players[1].life, mana: session::format_mana_pool(&p.mana_pool),
-            land_plays: p.land_plays_remaining, commander_tax: p.commander_tax, library: p.library.len(),
+            land_plays: state.land_plays_available(0), commander_tax: p.commander_tax, library: p.library.len(),
             hand: cards(state, &p.hand, false), battlefield: cards(state,&state.permanents_controlled_by(0),true),
             opponent_battlefield: cards(state,&state.permanents_controlled_by(1),true),
             command: cards(state,&p.command_zone,false), graveyard: cards(state,&p.graveyard,false),
@@ -288,6 +288,39 @@ mod tests {
             assert_eq!(game.app.state.players[1].library.len(), 92, "{}: opponent library", deck.key);
             assert!(view.actions.iter().any(|a|a.kind=="keep"), "{}: keep action", deck.key);
         }
+    }
+    #[test]
+    fn exploration_updates_web_action_list_and_undo() {
+        let db=sample::build_sample_db();
+        let mut state=GameState::new_commander(2);
+        state.card_db=Some(Arc::new(db.clone()));
+        state.phase=Phase::PreCombatMain;
+        let first=state.create_card_in_zone(sample::ids::FOREST,0,ZoneType::Hand);
+        let second=state.create_card_in_zone(sample::ids::FOREST,0,ZoneType::Hand);
+        let exploration=state.create_card_in_zone(sample::ids::EXPLORATION,0,ZoneType::Hand);
+        let mut game=WebSession {app:App::new(state,db),revision:0};
+        fn execute(game: &mut WebSession, action: Action) {
+            let index=game.app.cached_actions.iter().position(|a|*a==action).expect("legal action");
+            let revision=game.revision;
+            game.apply_checked(revision,index).unwrap();
+        }
+        execute(&mut game,Action::PlayLand {object_id:first});
+        assert_eq!(game.game_view().land_plays,0);
+        execute(&mut game,Action::CastSpell {object_id:exploration,targets:vec![]});
+        for _ in 0..8 {
+            if game.app.state.battlefield.contains(&exploration) {break;}
+            execute(&mut game,Action::PassPriority);
+        }
+        let view=game.game_view();
+        assert!(view.battlefield.iter().any(|c|c.id==exploration));
+        assert_eq!(view.land_plays,1);
+        assert!(view.actions.iter().any(|a|a.kind=="land"&&a.objects.contains(&second)));
+        execute(&mut game,Action::PlayLand {object_id:second});
+        assert_eq!(game.game_view().land_plays,0);
+        let revision=game.revision;
+        game.undo_checked(revision).unwrap();
+        assert_eq!(game.game_view().land_plays,1);
+        assert!(game.game_view().actions.iter().any(|a|a.kind=="land"&&a.objects.contains(&second)));
     }
     #[test]
     fn action_and_undo_restore_exact_state_and_reject_stale_action() {

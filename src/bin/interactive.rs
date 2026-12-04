@@ -257,7 +257,7 @@ fn display_game_state(state: &GameState, db: &CardDatabase) {
 
     // Land plays remaining
     if state.phase.is_main_phase() && state.priority_player == 0 {
-        println!("Land plays remaining: {}", p.land_plays_remaining);
+        println!("Land plays remaining: {}", state.land_plays_available(0));
     }
 
     // Hand

@@ -173,7 +173,16 @@ pub enum Target {
 pub struct PlayerState {
     pub life: i32,
     pub mana_pool: ManaPool,
+    /// Available land plays at the last reconciliation of static permissions.
     pub land_plays_remaining: u32,
+    /// Static extra-land permission already included in the cached allowance.
+    /// None denotes an older serialized state; preserve its allowance on migration.
+    #[serde(default)]
+    pub land_plays_static_bonus: Option<u32>,
+    /// Land plays already used in excess of the current allowance. Retaining
+    /// this debt prevents a removed and re-added permission from granting a new play.
+    #[serde(default)]
+    pub land_plays_deficit: u32,
     pub has_drawn_for_turn: bool,
     pub has_lost: bool,
     pub has_won: bool,
@@ -236,6 +245,8 @@ impl PlayerState {
             life: 20,
             mana_pool: ManaPool::empty(),
             land_plays_remaining: 1,
+            land_plays_static_bonus: Some(0),
+            land_plays_deficit: 0,
             has_drawn_for_turn: false,
             has_lost: false,
             has_won: false,
@@ -708,7 +719,7 @@ impl GameState {
             my_hand: &self.players[player].hand,
 
             my_mana_pool: &self.players[player].mana_pool,
-            my_land_plays_remaining: self.players[player].land_plays_remaining,
+            my_land_plays_remaining: self.land_plays_available(player),
 
             my_command_zone: &self.players[player].command_zone,
             opp_command_zone: &self.players[opp].command_zone,
@@ -805,6 +816,72 @@ impl GameState {
 
     pub fn card_db(&self) -> &CardDatabase {
         self.card_db.as_ref().expect("CardDatabase not set on GameState")
+    }
+
+    /// Extra land plays currently granted by battlefield static abilities.
+    fn static_land_play_bonus(&self, player: PlayerIndex) -> u32 {
+        let Some(db) = self.card_db.as_ref() else { return 0; };
+        self.battlefield.iter().filter_map(|id| {
+            let inst = self.objects.get(id)?;
+            if inst.controller != player { return None; }
+            db.get(inst.card_def_id)
+        }).flat_map(|def| def.static_abilities.iter()).filter_map(|ability| {
+            match ability {
+                crate::layers::StaticAbility::ExtraLandDrops { count } => Some(*count),
+                _ => None,
+            }
+        }).fold(0u32, u32::saturating_add)
+    }
+
+    fn land_play_balance_with_bonus(&self, player: PlayerIndex, bonus: u32) -> i64 {
+        let p = &self.players[player];
+        i64::from(p.land_plays_remaining) - i64::from(p.land_plays_deficit)
+            + i64::from(bonus) - i64::from(p.land_plays_static_bonus.unwrap_or(bonus))
+    }
+
+    /// Signed allowance, including any excess land plays already used this turn.
+    pub fn land_play_balance(&self, player: PlayerIndex) -> i64 {
+        self.land_play_balance_with_bonus(player, self.static_land_play_bonus(player))
+    }
+
+    /// CR 305.2: compare lands already played with the total allowed now.
+    pub fn land_plays_available(&self, player: PlayerIndex) -> u32 {
+        self.land_play_balance(player).clamp(0, i64::from(u32::MAX)) as u32
+    }
+
+    fn set_land_play_balance(&mut self, player: PlayerIndex, bonus: u32, balance: i64) {
+        let p = &mut self.players[player];
+        p.land_plays_static_bonus = Some(bonus);
+        p.land_plays_remaining = balance.clamp(0, i64::from(u32::MAX)) as u32;
+        p.land_plays_deficit = (-balance).clamp(0, i64::from(u32::MAX)) as u32;
+    }
+
+    pub fn reconcile_land_plays(&mut self, player: PlayerIndex) {
+        let bonus = self.static_land_play_bonus(player);
+        let balance = self.land_play_balance_with_bonus(player, bonus);
+        self.set_land_play_balance(player, bonus, balance);
+    }
+
+    /// Reset the active player's allowance when their new turn begins.
+    pub fn reset_land_plays(&mut self, player: PlayerIndex) {
+        let bonus = self.static_land_play_bonus(player);
+        self.set_land_play_balance(player, bonus, 1 + i64::from(bonus));
+    }
+
+    /// Spend a play only when the live allowance permits it.
+    pub fn spend_land_play(&mut self, player: PlayerIndex) -> bool {
+        let bonus = self.static_land_play_bonus(player);
+        let balance = self.land_play_balance_with_bonus(player, bonus);
+        if balance <= 0 { return false; }
+        self.set_land_play_balance(player, bonus, balance - 1);
+        true
+    }
+
+    /// A resolving one-shot effect (e.g. Explore) adds to the current turn's allowance.
+    pub fn grant_land_play(&mut self, player: PlayerIndex) {
+        let bonus = self.static_land_play_bonus(player);
+        let balance = self.land_play_balance_with_bonus(player, bonus);
+        self.set_land_play_balance(player, bonus, balance + 1);
     }
 
     /// Create a lightweight snapshot of the current game state for later restore.
@@ -1265,6 +1342,7 @@ impl GameState {
         // Phase 2: Write — apply collected effects
         self.next_timestamp = ts;
         self.continuous_effects.extend(new_effects);
+        self.reconcile_land_plays(self.active_player);
     }
 
     /// Remove all UntilEndOfTurn continuous effects (called during cleanup).

@@ -28,6 +28,7 @@ pub(super) fn resolve_top_of_stack(state: &mut GameState) {
 
     // Check state-based actions after resolution
     super::sba::check_state_based_actions(state);
+    state.reconcile_land_plays(state.active_player);
 }
 
 /// Resolve a spell.

@@ -5305,3 +5305,95 @@ fn test_nirkana_revenant_no_bonus_on_non_swamp() {
         "No black mana bonus should be added for non-Swamp lands"
     );
 }
+
+
+// CR 305.2: land plays are based on the current total permission, not just
+// the static abilities present at the beginning of the turn.
+#[test]
+fn exploration_grants_second_land_immediately_on_turn_one() {
+    let mut state = GameState::new_commander(2);
+    state.card_db = Some(Arc::new(sample::build_sample_db()));
+    state.phase = Phase::PreCombatMain;
+    let first = state.create_card_in_zone(sample::ids::FOREST, 0, ZoneType::Hand);
+    let second = state.create_card_in_zone(sample::ids::FOREST, 0, ZoneType::Hand);
+    let third = state.create_card_in_zone(sample::ids::FOREST, 0, ZoneType::Hand);
+    let exploration = state.create_card_in_zone(sample::ids::EXPLORATION, 0, ZoneType::Hand);
+    rules::apply_action(&mut state, &Action::PlayLand { object_id: first });
+    assert_eq!(state.land_plays_available(0), 0);
+    let cast = Action::CastSpell { object_id: exploration, targets: vec![] };
+    assert!(legal_actions(&state).contains(&cast));
+    rules::apply_action(&mut state, &cast);
+    assert_eq!(state.land_plays_available(0), 0, "no permission while on stack");
+    rules::apply_action(&mut state, &Action::PassPriority);
+    rules::apply_action(&mut state, &Action::PassPriority);
+    assert!(state.battlefield.contains(&exploration));
+    assert_eq!(state.turn_number, 1);
+    assert_eq!(state.land_plays_available(0), 1);
+    assert_eq!(state.players[0].land_plays_remaining, 1);
+    let play = Action::PlayLand { object_id: second };
+    assert!(legal_actions(&state).contains(&play));
+    rules::apply_action(&mut state, &play);
+    assert!(state.battlefield.contains(&second));
+    assert_eq!(state.land_plays_available(0), 0);
+    assert!(!legal_actions(&state).contains(&Action::PlayLand { object_id: third }));
+}
+
+#[test]
+fn extra_land_permissions_stack_and_do_not_reset_when_removed() {
+    let mut state = GameState::new_commander(2);
+    state.card_db = Some(Arc::new(sample::build_sample_db()));
+    state.phase = Phase::PreCombatMain;
+    let source = state.create_card_in_zone(sample::ids::EXPLORATION, 0, ZoneType::Battlefield);
+    let a = state.create_card_in_zone(sample::ids::FOREST, 0, ZoneType::Hand);
+    let b = state.create_card_in_zone(sample::ids::FOREST, 0, ZoneType::Hand);
+    let c = state.create_card_in_zone(sample::ids::FOREST, 0, ZoneType::Hand);
+    assert_eq!(state.land_plays_available(0), 2);
+    for id in [a,b] {
+        let action = Action::PlayLand { object_id: id };
+        assert!(legal_actions(&state).contains(&action));
+        rules::apply_action(&mut state, &action);
+    }
+    state.move_object(source, ZoneType::Battlefield, ZoneType::Graveyard);
+    state.refresh_continuous_effects();
+    assert_eq!(state.land_play_balance(0), -1);
+    assert_eq!(state.land_plays_available(0), 0);
+    assert!(!legal_actions(&state).contains(&Action::PlayLand { object_id: c }));
+    state.move_object(source, ZoneType::Graveyard, ZoneType::Battlefield);
+    state.refresh_continuous_effects();
+    assert_eq!(state.land_plays_available(0), 0, "re-entering cannot reset spent plays");
+    let second_source = state.create_card_in_zone(sample::ids::EXPLORATION, 0, ZoneType::Battlefield);
+    state.refresh_continuous_effects();
+    assert_eq!(state.land_plays_available(0), 1);
+    state.objects.get_mut(&second_source).unwrap().controller = 1;
+    assert_eq!(state.land_plays_available(0), 0, "control changes remove permission");
+    state.objects.get_mut(&second_source).unwrap().controller = 0;
+    assert_eq!(state.land_plays_available(0), 1);
+    rules::apply_action(&mut state, &Action::PlayLand { object_id: c });
+    assert_eq!(state.land_plays_available(0), 0);
+    state.reset_land_plays(0);
+    assert_eq!(state.land_plays_available(0), 3);
+}
+
+#[test]
+fn one_shot_land_permission_pays_existing_deficit_and_resets() {
+    let mut state = GameState::new_commander(2);
+    state.card_db = Some(Arc::new(sample::build_sample_db()));
+    state.phase = Phase::PreCombatMain;
+    let source = state.create_card_in_zone(sample::ids::EXPLORATION, 0, ZoneType::Battlefield);
+    for _ in 0..2 {
+        let land = state.create_card_in_zone(sample::ids::FOREST, 0, ZoneType::Hand);
+        rules::apply_action(&mut state, &Action::PlayLand { object_id: land });
+    }
+    state.move_object(source, ZoneType::Battlefield, ZoneType::Graveyard);
+    state.refresh_continuous_effects();
+    state.grant_land_play(0);
+    assert_eq!(state.land_plays_available(0), 0);
+    state.grant_land_play(0);
+    assert_eq!(state.land_plays_available(0), 1);
+    let land = state.create_card_in_zone(sample::ids::FOREST, 0, ZoneType::Hand);
+    assert!(legal_actions(&state).contains(&Action::PlayLand { object_id: land }));
+    rules::apply_action(&mut state, &Action::PlayLand { object_id: land });
+    assert_eq!(state.land_plays_available(0), 0);
+    state.reset_land_plays(0);
+    assert_eq!(state.land_plays_available(0), 1);
+}

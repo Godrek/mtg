@@ -432,6 +432,7 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                 && player == state.active_player
                 && state.stack.is_empty();
 
+            let can_play_land = is_main && state.land_plays_available(player) > 0;
             let db = state.card_db();
             let hand = &state.players[player].hand;
 
@@ -442,11 +443,8 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                     None => continue,
                 };
 
-                // Play lands (sorcery speed, once per turn)
-                if def.is_land()
-                    && is_main
-                    && state.players[player].land_plays_remaining > 0
-                {
+                // Play lands at sorcery speed, subject to the current allowance.
+                if def.is_land() && can_play_land {
                     actions.push(Action::PlayLand { object_id: obj_id });
                 }
 
@@ -568,7 +566,7 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
             }
 
             // Play lands from graveyard (Crucible of Worlds, Conduit of Worlds, etc.)
-            if is_main && state.players[player].land_plays_remaining > 0 {
+            if can_play_land {
                 let has_gy_land_play = state.battlefield.iter().any(|&bid| {
                     let binst = &state.objects[&bid];
                     if binst.controller != player { return false; }

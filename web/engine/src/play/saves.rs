@@ -79,6 +79,7 @@ fn decode(raw: &str) -> Result<WebSession,String> {
     // Reattach the immutable database and generated token definitions. Serde
     // reconstructs the transient cache; do not advance phases or replay actions.
     state.card_db=Some(Arc::new(db.clone()));
+    for player in 0..state.players.len() { state.reconcile_land_plays(player); }
     let mut app=App::new(state,db);
     app.actions_taken=snapshot.actions_taken;
     app.action_log=snapshot.action_log;
@@ -126,6 +127,28 @@ mod tests {
         assert_eq!(restored.app.actions_taken,12);
         assert_eq!(restored.app.action_log,game.app.action_log);
         assert!(restored.app.undo_stack.is_empty());
+    }
+    #[test]
+    fn land_permission_debt_survives_save_and_legacy_json_loads() {
+        let mut game=WebSession::new("flubs").unwrap();
+        game.app.state.phase=Phase::PreCombatMain;
+        let state=&mut game.app.state;
+        let exploration=state.create_card_in_zone(sample::ids::EXPLORATION,0,ZoneType::Battlefield);
+        assert!(state.spend_land_play(0));
+        assert!(state.spend_land_play(0));
+        state.move_object(exploration,ZoneType::Battlefield,ZoneType::Graveyard);
+        state.reconcile_land_plays(0);
+        let mut restored=decode(&encode(&game).unwrap()).unwrap();
+        assert_eq!(restored.app.state.land_play_balance(0),-1);
+        restored.app.state.move_object(exploration,ZoneType::Graveyard,ZoneType::Battlefield);
+        assert_eq!(restored.app.state.land_plays_available(0),0);
+        let mut legacy:serde_json::Value=serde_json::from_str(&encode(&game).unwrap()).unwrap();
+        for player in legacy["state"]["players"].as_array_mut().unwrap() {
+            player.as_object_mut().unwrap().remove("land_plays_static_bonus");
+            player.as_object_mut().unwrap().remove("land_plays_deficit");
+        }
+        let restored=decode(&legacy.to_string()).unwrap();
+        assert_eq!(restored.app.state.land_plays_available(0),0);
     }
     #[test]
     fn rejects_malformed_incompatible_and_missing_objects() {

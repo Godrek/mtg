@@ -25,6 +25,10 @@ pub(crate) use tokens::create_token_from_combo;
 
 /// Apply an action to the game state, advancing it.
 pub fn apply_action(state: &mut GameState, action: &Action) {
+    // Legacy snapshots must establish a baseline before any battlefield change.
+    if state.players[state.active_player].land_plays_static_bonus.is_none() {
+        state.reconcile_land_plays(state.active_player);
+    }
     match action {
         Action::PassPriority => {
             // If there's a pending tutor, passing means "fail to find" —
@@ -78,7 +82,10 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
         Action::PlayLand { object_id } => {
             let obj_id = *object_id;
             let player = state.priority_player;
-            state.players[player].land_plays_remaining -= 1;
+            if player != state.active_player || !state.phase.is_main_phase()
+                || !state.stack.is_empty() || !state.spend_land_play(player) {
+                return;
+            }
             state.move_object(obj_id, ZoneType::Hand, ZoneType::Battlefield);
             // Lands enter untapped by default (we'd check for "enters tapped" later)
             if let Some(inst) = state.objects.get_mut(&obj_id) {
@@ -99,7 +106,10 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
         Action::PlayLandFromGraveyard { object_id } => {
             let obj_id = *object_id;
             let player = state.priority_player;
-            state.players[player].land_plays_remaining -= 1;
+            if player != state.active_player || !state.phase.is_main_phase()
+                || !state.stack.is_empty() || !state.spend_land_play(player) {
+                return;
+            }
             state.move_object(obj_id, ZoneType::Graveyard, ZoneType::Battlefield);
             if let Some(inst) = state.objects.get_mut(&obj_id) {
                 inst.tapped = false;

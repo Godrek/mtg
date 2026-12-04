@@ -906,7 +906,7 @@ pub(super) fn resolve_effect(
         }
 
         Effect::ExtraLandDrop => {
-            state.players[controller].land_plays_remaining += 1;
+            state.grant_land_play(controller);
         }
 
         Effect::Surveil { count } => {
