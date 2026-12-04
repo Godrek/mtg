@@ -2,6 +2,10 @@
 
 Instructions for AI agents working on this codebase.
 
+## Agent model and reasoning routing
+
+Before starting work or spawning a subagent, read [Agent model routing and reasoning policy](docs/agent-model-routing.md). Use standard speed and the least expensive suitable model/effort; classify delegated tasks using the same policy. Pass the policy reference in every subagent handoff. Report unavailable model controls and actual settings only when verifiable. Follow the milestone budget and escalation gates.
+
 ## Project Overview
 
 MTG Commander Goldfish Simulator -- a Rust-based Magic: The Gathering Commander rules engine with an interactive TUI for goldfish (solitaire) play. The primary entry point is the TUI goldfish player. Commander format only (100-card singleton decks with a commander).
