@@ -645,6 +645,18 @@ pub struct PlayerView<'a> {
 }
 
 impl GameState {
+    pub fn commander_mana_choice(&self, player: PlayerIndex, choice: Option<crate::mana::Color>) -> bool {
+        let controller = &self.players[player];
+        let colors = [controller.commander_card_id, controller.partner_commander_card_id]
+            .into_iter().flatten()
+            .filter_map(|id| self.card_db().get(id))
+            .flat_map(|def| def.color_identity());
+        match choice {
+            Some(color) => colors.into_iter().any(|candidate| candidate == color),
+            None => colors.into_iter().next().is_none(),
+        }
+    }
+
     /// Build a `PlayerView` for the given player, exposing only information
     /// that player is entitled to see under the MTG rules.
     ///

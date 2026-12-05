@@ -39,6 +39,7 @@ pub enum RulesEventKind {
     LandEntered,
     SpellCast,
     CardDiscarded,
+    TappedForMana,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

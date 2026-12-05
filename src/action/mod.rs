@@ -684,6 +684,9 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                 if !inst.tapped && !def.mana_abilities.is_empty()
                     && (!inst.summoning_sick || !state.is_creature(obj_id) || state.has_keyword(obj_id, KeywordAbility::Haste)) {
                     for (i, ma) in def.mana_abilities.iter().enumerate() {
+                        if let ManaAbility::TapForCommanderColor(choice) = ma {
+                            if !state.commander_mana_choice(player, *choice) { continue; }
+                        }
                         // Skip conditional mana abilities that can't produce mana
                         if matches!(ma, ManaAbility::TapForLegendaryColors) {
                             // Mox Amber: only offer if we control a legendary

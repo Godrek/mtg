@@ -191,7 +191,7 @@ fn supported_definition(def: &CardDef) -> bool {
         && def.mana_abilities.iter().all(|a| {
             matches!(
                 a,
-                ManaAbility::TapForColor(_)
+                ManaAbility::TapForCommanderColor(_) | ManaAbility::TapForColor(_)
                     | ManaAbility::TapForColorless
                     | ManaAbility::TapForColorlessAmount(_)
             )

@@ -87,6 +87,28 @@ pub fn scenarios(
     face_index: usize,
     compiled: Option<&CompiledFace>,
 ) -> Vec<Scenario> {
+    if face_index == 0
+        && matches!(
+            card.oracle_id.as_str(),
+            AZUSA | "0895c9b7-ae7d-4bb3-af17-3b75deb50a25" | "0bc7f093-bef0-4f1a-852c-4b75ebf54838"
+        )
+    {
+        let land_permission = card.oracle_id == AZUSA;
+        let result = compiled.map(|face| strict_resource_scenario(face, land_permission));
+        return vec![Scenario {
+            name: if land_permission {
+                "strict_extra_land_limit"
+            } else {
+                "strict_commander_color_choice"
+            },
+            status: match result {
+                None => "blocked",
+                Some(Err(_)) => "failed",
+                Some(Ok(())) => "passed",
+            },
+            detail: result.and_then(Result::err),
+        }];
+    }
     if card.oracle_id != PROVISIONER || face_index != 0 {
         return Vec::new();
     }
@@ -216,4 +238,138 @@ fn apply(game: &mut GameState, action: Action) -> Result<(), &'static str> {
     }
     rules::apply_action(game, &action);
     Ok(())
+}
+
+/// Deterministic scenario decks isolate the pinned subject and never count as preset admission.
+fn strict_resource_scenario(
+    face: &CompiledFace,
+    land_permission: bool,
+) -> Result<(), &'static str> {
+    use mtg_gto::session::{StrictError, StrictSession};
+    let forest = compile_face(OracleFace {
+        name: "Forest",
+        type_line: "Basic Land — Forest",
+        ..Default::default()
+    })
+    .compiled
+    .ok_or("Forest did not compile")?;
+    let commander = compile_face(OracleFace {
+        name: "Scenario Commander",
+        type_line: "Legendary Creature — Elf",
+        mana_cost: Some("{G}{U}"),
+        power: Some("1"),
+        toughness: Some("1"),
+        ..Default::default()
+    })
+    .compiled
+    .ok_or("Supporting commander did not compile")?;
+    let mut deck = vec![2; 100];
+    deck[0] = 1;
+    let mut catalog = std::collections::BTreeMap::from([(1, commander), (2, forest)]);
+    let subject = if land_permission {
+        1
+    } else {
+        deck[1] = 3;
+        3
+    };
+    catalog.insert(subject, face.clone());
+    let mut session = (1..=128)
+        .find_map(|seed| {
+            let game = StrictSession::new(&catalog, [&deck; 2], [1; 2], seed).ok()?;
+            (land_permission
+                || game.state().players[0]
+                    .hand
+                    .iter()
+                    .any(|id| game.state().objects[id].card_def_id == subject))
+            .then_some(game)
+        })
+        .ok_or("Failed to admit seeded scenario with subject available")?;
+    let mut land_turn = 0;
+    let mut plays = 0;
+    for _ in 0..600 {
+        let state = session.state();
+        let actor = state.priority_player;
+        let actions = legal_actions(state);
+        let main = actor == 0 && state.active_player == 0 && state.phase == Phase::PreCombatMain;
+        let source = state
+            .battlefield
+            .iter()
+            .copied()
+            .find(|id| state.objects[id].card_def_id == subject);
+        if let Some(id) = source.filter(|_| main && state.stack.is_empty()) {
+            if !land_permission {
+                let activate = |index| Action::ActivateManaAbility {
+                    object_id: id,
+                    ability_index: index,
+                };
+                let revision = session.revision();
+                if session.apply_action(revision, actor, &activate(0))
+                    != Err(StrictError::IllegalAction)
+                    || session.revision() != revision
+                {
+                    return Err("Off-identity activation was accepted or mutated revision");
+                }
+                for index in 0..6 {
+                    if actions.contains(&activate(index)) != matches!(index, 1 | 4) {
+                        return Err("Incorrect commander color choices");
+                    }
+                }
+                session
+                    .apply_action(revision, actor, &activate(1))
+                    .map_err(|_| "Blue activation failed")?;
+                return (session.state().players[0].mana_pool.blue == 1
+                    && session.state().rules_events.last().is_some_and(|event| {
+                        event.kind == mtg_gto::events::RulesEventKind::TappedForMana
+                            && event.object == id
+                            && event.actor == actor
+                    })
+                    && session.state().objects[&id].tapped
+                    && session.state().stack.is_empty())
+                .then_some(())
+                .ok_or("Incorrect mana output");
+            }
+            if state.land_plays_available(0) == 0 {
+                let hand = &state.players[0].hand;
+                let land = hand.first().ok_or("Missing fourth land for rejection")?;
+                let extra = Action::PlayLand { object_id: *land };
+                if plays != 3 {
+                    return Err("Incorrect number of permitted land plays");
+                }
+                return (session.apply_action(session.revision(), actor, &extra)
+                    == Err(StrictError::IllegalAction))
+                .then_some(())
+                .ok_or("Fourth land was accepted");
+            }
+        }
+        let priority = |a: &Action| match a {
+            Action::MulliganKeep => 0,
+            Action::CastCommander { .. } if main && land_permission => 1,
+            Action::CastSpell { object_id, .. } | Action::PlayLand { object_id }
+                if main && state.objects[object_id].card_def_id == subject =>
+            {
+                1
+            }
+            Action::PlayLand { .. } if main => 2,
+            Action::DeclareAttackers { attackers } if attackers.is_empty() => 3,
+            Action::DeclareBlockers { blocks } if blocks.is_empty() => 3,
+            Action::PassPriority | Action::Discard { .. } => 4,
+            _ => 9,
+        };
+        let action = actions
+            .iter()
+            .min_by_key(|a| priority(a))
+            .filter(|a| priority(a) < 9)
+            .ok_or("Scenario could not advance")?;
+        if actor == 0 && matches!(action, Action::PlayLand { .. }) {
+            if land_turn != state.turn_number {
+                plays = 0;
+                land_turn = state.turn_number;
+            }
+            plays += 1;
+        }
+        session
+            .apply_action(session.revision(), actor, action)
+            .map_err(|_| "Scenario command failed")?;
+    }
+    Err("Strict scenario exceeded action bound")
 }

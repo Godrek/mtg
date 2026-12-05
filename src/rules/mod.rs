@@ -163,14 +163,18 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             };
 
             if let Some(ma) = ma {
-                state.objects.get_mut(&obj_id).expect("checked mana source").tapped = true;
+                if let ManaAbility::TapForCommanderColor(choice) = ma {
+                    if !state.commander_mana_choice(player, choice) { return; }
+                }
+                tap_mana_source(state, player, obj_id);
                 if matches!(ma, ManaAbility::TapSacrificeForColor(_)) {
                     state.move_object(obj_id, ZoneType::Battlefield, ZoneType::Graveyard);
                     state.refresh_continuous_effects();
                     state.consecutive_passes = 0;
                 }
                 match &ma {
-                    ManaAbility::TapForColor(color) | ManaAbility::TapSacrificeForColor(color) => {
+                    ManaAbility::TapForCommanderColor(None) => {}
+                    ManaAbility::TapForCommanderColor(Some(color)) | ManaAbility::TapForColor(color) | ManaAbility::TapSacrificeForColor(color) => {
                         state.players[player].mana_pool.add_color(*color, 1);
                     }
                     ManaAbility::TapForColorless => {
@@ -669,6 +673,14 @@ fn record_event(
     };
     triggers::dispatch(state, event);
     id
+}
+
+fn tap_mana_source(state: &mut GameState, player: PlayerIndex, source: ObjectId) {
+    state.objects.get_mut(&source).expect("checked mana source").tapped = true;
+    if state.rules_v2.is_some() {
+        record_event(state, RulesEventKind::TappedForMana, player, source,
+            ZoneType::Battlefield, ZoneType::Battlefield, None);
+    }
 }
 
 fn enter_land(state: &mut GameState, player: PlayerIndex, id: ObjectId, from: ZoneType, played: bool) {

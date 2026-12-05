@@ -194,6 +194,8 @@ fn source_options(state: &GameState, player: PlayerIndex, excluded: Option<Objec
         let mut outputs = Vec::new();
         for ability in &def.mana_abilities {
             let colors: &[Color] = match ability {
+                ManaAbility::TapForCommanderColor(Some(color)) if state.commander_mana_choice(player, Some(*color)) => std::slice::from_ref(color),
+                ManaAbility::TapForCommanderColor(_) => &[],
                 ManaAbility::TapForColor(c) => std::slice::from_ref(c),
                 ManaAbility::TapForChoice(cs) => cs,
                 ManaAbility::TapForAny => &Color::ALL,
@@ -309,7 +311,7 @@ pub fn can_auto_pay(state:&GameState,player:PlayerIndex,cost:&crate::mana::ManaC
 fn apply_plan(state:&mut GameState,player:PlayerIndex,plan:PaymentPlan) {
     state.players[player].mana_pool=plan.pool;
     for id in plan.tapped {
-        if let Some(inst)=state.objects.get_mut(&id) {inst.tapped=true;}
+        super::tap_mana_source(state, player, id);
     }
     state.invalidate_characteristics_cache();
 }

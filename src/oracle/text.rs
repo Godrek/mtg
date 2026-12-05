@@ -101,7 +101,7 @@ pub(super) fn compile_text(compiler: &mut Compiler<'_>) {
                 DiagnosticKind::Invalid,
                 "A spell needs a resolution clause",
             );
-        } else if let Some(effect) = parse_effect(compiler, text, 0) {
+        } else if let Some(effect) = parse_body(compiler, text, "casting") {
             if let Some(program) = compiler.lower(text, &effect) {
                 compiler.oracle_ability(text, Ability::Spell { effect, program });
             }
@@ -199,10 +199,17 @@ fn compile_permanent_ability(compiler: &mut Compiler<'_>, mut text: Text<'_>) {
     let name = compiler.face.name;
     while !text.is_empty() {
         let (first, remaining) = text.sentence();
-        if first.is("You may play an additional land on each of your turns") {
+        let extra_plays = if first.is("You may play an additional land on each of your turns") {
+            Some(1)
+        } else if first.is("You may play two additional lands on each of your turns") {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(count) = extra_plays {
             compiler.oracle_ability(
                 first,
-                Ability::Static(StaticAbility::ExtraLandDrops { count: 1 }),
+                Ability::Static(StaticAbility::ExtraLandDrops { count }),
             );
         } else if is_self_tapped(first, name, &compiler.definition.card_types) {
             compiler.oracle_ability(first, Ability::EntersTapped);
@@ -239,7 +246,14 @@ fn is_self_tapped(text: Text<'_>, name: &str, types: &[CardType]) -> bool {
 }
 
 fn compile_single_ability(compiler: &mut Compiler<'_>, text: Text<'_>) {
-    if let Some(ability) = tap_mana(text) {
+    if text.is("{T}: Add one mana of any color in your commander's color identity") {
+        for choice in Color::ALL.into_iter().map(Some).chain([None]) {
+            compiler.oracle_ability(
+                text,
+                Ability::Mana(ManaAbility::TapForCommanderColor(choice)),
+            );
+        }
+    } else if let Some(ability) = tap_mana(text) {
         compiler.oracle_ability(text, Ability::Mana(ability));
     } else if let Some(body) = text.strip_prefix("Landfall — ") {
         // Landfall is an ability word. Only expand it when the event it labels matches.
@@ -354,7 +368,7 @@ fn compile_activation(compiler: &mut Compiler<'_>, text: Text<'_>, cost: Text<'_
             "Activation requires a tap or fixed generic mana cost with an optional tap",
         );
     }
-    let effect = parse_effect(compiler, body, 0);
+    let effect = parse_body(compiler, body, "activation");
     if let (Some(cost_value), Some(effect)) = (mana, effect) {
         if produces_mana(&effect) {
             compiler.error(
@@ -501,8 +515,21 @@ fn parse_trigger_effect(compiler: &mut Compiler<'_>, body: Text<'_>) -> Option<E
         }
         None
     } else {
-        parse_effect(compiler, body, 0)
+        parse_body(compiler, body, "trigger stack placement")
     }
+}
+
+fn parse_body(compiler: &mut Compiler<'_>, body: Text<'_>, timing: &str) -> Option<Effect> {
+    if body.strip_prefix("choose ").is_some() && body.split(" —").is_some() {
+        compiler.error(
+            body,
+            Capability::ModeChoice,
+            DiagnosticKind::Unsupported,
+            &format!("Mode selection during {timing} is unsupported"),
+        );
+        return None;
+    }
+    parse_effect(compiler, body, 0)
 }
 
 fn parse_effect(compiler: &mut Compiler<'_>, text: Text<'_>, depth: usize) -> Option<Effect> {
@@ -522,9 +549,6 @@ fn parse_effect(compiler: &mut Compiler<'_>, text: Text<'_>, depth: usize) -> Op
     }
 
     let nested = depth + 1;
-    if let Some(modes) = text.strip_prefix("choose one —") {
-        return compile_modes(compiler, modes, nested);
-    }
 
     let (first, following) = text.sentence();
     let first = first.trim();
@@ -671,46 +695,5 @@ fn token(token_type: PredefinedToken) -> Effect {
     Effect::CreatePredefinedToken {
         token_type,
         count: 1,
-    }
-}
-
-fn compile_modes(compiler: &mut Compiler<'_>, text: Text<'_>, depth: usize) -> Option<Effect> {
-    let mut modes = Vec::new();
-    let mut offset = 0;
-    let mut complete = true;
-    for mode in text.raw.split('•') {
-        let part = text.tail(offset).head(mode.len()).trim();
-        if offset == 0 {
-            if !part.is_empty() {
-                compiler.error(
-                    part,
-                    Capability::ModeChoice,
-                    DiagnosticKind::Invalid,
-                    "Expected the first mode to start with a bullet",
-                );
-                complete = false;
-            }
-        } else {
-            let effect = parse_effect(compiler, part, depth);
-            complete &= effect.is_some();
-            modes.extend(effect);
-        }
-        offset += mode.len() + '•'.len_utf8();
-    }
-    if complete && (2..=32).contains(&modes.len()) {
-        Some(Effect::Modal {
-            choices: modes,
-            choose_count: 1,
-        })
-    } else {
-        if complete {
-            compiler.error(
-                text,
-                Capability::ModeChoice,
-                DiagnosticKind::Invalid,
-                "A single-mode choice needs between two and 32 alternatives",
-            );
-        }
-        None
     }
 }

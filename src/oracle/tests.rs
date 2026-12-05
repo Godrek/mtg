@@ -9,7 +9,7 @@ use crate::game::{GameState, Phase};
 use crate::mana::Color;
 use crate::rules::{
     self,
-    decision::{Answer, Artifact, Instruction},
+    decision::{Answer, Instruction},
 };
 use std::sync::Arc;
 
@@ -95,18 +95,14 @@ fn lowers_one_trigger_clause_with_two_event_predicates() {
 }
 
 #[test]
-fn lowers_nested_modes_sequences_and_conditionals() {
-    let face = compile(sorcery(
-        "Choose one —\n• If you have no cards in hand, draw a card, then create a Food token. Otherwise, discard a card.\n• Create a Treasure token.",
-    ));
+fn composes_resolution_conditionals_and_sequences() {
+    use crate::rules::decision::Artifact;
+    let face = compile(sorcery("If you have no cards in hand, draw a card, then create a Food token. Otherwise, discard a card."));
     let Ability::Spell { program, .. } = &face.abilities()[0].ability else {
-        panic!("expected the resolution program");
+        panic!("expected spell");
     };
-    let [Instruction::ChooseMode(modes)] = program.body.as_slice() else {
-        panic!("expected one modal instruction");
-    };
-    let [Instruction::IfHandEmpty { empty, otherwise }] = modes[0].body.as_slice() else {
-        panic!("expected conditional first mode");
+    let [Instruction::IfHandEmpty { empty, otherwise }] = program.body.as_slice() else {
+        panic!("expected conditional");
     };
     assert!(matches!(empty.as_slice(), [Instruction::Sequence(effects)]
         if effects == &[Instruction::Draw, Instruction::Create(Artifact::Food)]));
@@ -114,9 +110,26 @@ fn lowers_nested_modes_sequences_and_conditionals() {
         otherwise.as_slice(),
         [Instruction::ChooseHandCard { .. }]
     ));
-    assert_eq!(modes[1].body, [Instruction::Create(Artifact::Treasure)]);
-    assert!(modes[0].label.contains("Draw a card"));
-    assert!(modes[0].label.contains("Discard a card"));
+}
+
+#[test]
+fn rejects_modes_before_resolution() {
+    let modes = "Choose one —\n• Draw a card.\n• Create a Treasure token.";
+    let activation = format!("{{T}}: {modes}");
+    let trigger = format!("Whenever you discard a card, {modes}");
+    for (input, timing) in [
+        (sorcery(modes), "casting"),
+        (permanent("Guide", &activation), "activation"),
+        (permanent("Guide", &trigger), "trigger stack placement"),
+    ] {
+        let result = compile_face(input);
+        assert!(result.compiled.is_none());
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.capability == Capability::ModeChoice
+                && diagnostic.message.contains(timing)));
+    }
 }
 
 #[test]

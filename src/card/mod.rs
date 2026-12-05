@@ -65,6 +65,9 @@ pub enum ManaAbility {
     TapForLegendaryColors,
     /// Tap and sacrifice the source to add one mana of the given color.
     TapSacrificeForColor(Color),
+    /// One legal output of a commander-identity mana ability. A colorless
+    /// commander allows the source to tap without producing mana (CR 106.5).
+    TapForCommanderColor(Option<Color>),
 }
 
 /// An activated ability that uses the stack.
