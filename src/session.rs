@@ -480,6 +480,7 @@ pub fn format_card_on_battlefield(state: &GameState, db: &CardDatabase, oid: Obj
 
 pub fn format_stack_entry(state: &GameState, entry: &crate::game::StackEntry, db: &CardDatabase) -> String {
     match &entry.source {
+        crate::game::StackSource::TargetedActivation { source, operation, .. } => format!("{operation:?}: {}", card_name(state, source.id, db)),
         crate::game::StackSource::Spell(obj_id) => {
             let name = card_name(state, *obj_id, db);
             format!("Spell: {}", name)

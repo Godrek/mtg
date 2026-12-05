@@ -357,3 +357,121 @@ fn additive_land_types_follow_live_sources_and_preserve_action_ids() {
     assert_eq!(game.players[0].mana_pool.blue, 1);
     assert!(game.has_subtype(land, "Gate"));
 }
+
+#[test]
+fn targeted_activation_rechecks_incarnations_and_live_legality() {
+    use crate::{action::legal_actions, game::Target};
+    use ZoneType::{Battlefield, Exile};
+    let mut db = CardDatabase::new();
+    let equipment = compile(OracleFace {
+        name: "Equipment fixture",
+        type_line: "Artifact — Equipment",
+        mana_cost: Some("{1}"),
+        oracle_text: "Equipped creature has haste and shroud.\nEquip {1}",
+        ..Default::default()
+    });
+    db.insert(equipment.to_card_def(1));
+    db.insert(compile(permanent("Invoker", "{T}: Untap target creature.")).to_card_def(2));
+    let mut game = GameState::new(2);
+    game.card_db = Some(Arc::new(db));
+    game.rules_v2 = Some(Default::default());
+    game.phase = Phase::PreCombatMain;
+    let gear = game.create_card_in_zone(1, 0, Battlefield);
+    let old = game.create_card_in_zone(2, 0, Battlefield);
+    let new = game.create_card_in_zone(2, 0, Battlefield);
+    let foe = game.create_card_in_zone(2, 1, Battlefield);
+    game.refresh_continuous_effects();
+    let equip = |target_id| Action::Equip {
+        equipment_id: gear,
+        target_id,
+    };
+    let resolve = |game: &mut GameState| {
+        rules::apply_action(game, &Action::PassPriority);
+        rules::apply_action(game, &Action::PassPriority);
+    };
+    assert!(!legal_actions(&game).contains(&equip(old))); // insufficient mana
+    game.players[0].mana_pool.colorless = 5;
+    game.phase = Phase::Upkeep;
+    assert!(!legal_actions(&game).contains(&equip(old)));
+    game.phase = Phase::PreCombatMain;
+    assert!(!legal_actions(&game).contains(&equip(foe)));
+    rules::apply_action(&mut game, &equip(old));
+    assert_eq!(game.players[0].mana_pool.colorless, 4);
+    assert_eq!(game.stack.len(), 1);
+    assert!(!legal_actions(&game).contains(&equip(new)));
+    assert_eq!(game.objects[&gear].attached_to, None);
+    resolve(&mut game);
+    assert_eq!(game.objects[&old].attachments, [gear]);
+    assert!(game.has_keyword(old, KeywordAbility::Haste));
+    assert!(!legal_actions(&game).contains(&equip(old)));
+
+    rules::apply_action(&mut game, &equip(new));
+    let pending = game.snapshot();
+    game.move_object(new, Battlefield, Exile);
+    game.move_object(new, Exile, Battlefield);
+    resolve(&mut game);
+    assert_eq!(game.objects[&gear].attached_to, Some(old));
+    assert_eq!(game.players[0].mana_pool.colorless, 3);
+
+    game.restore(pending.clone());
+    game.set_permanent_controller(new, 1);
+    resolve(&mut game);
+    assert_eq!(game.objects[&gear].attached_to, Some(old));
+
+    game.restore(pending.clone());
+    game.objects
+        .get_mut(&new)
+        .unwrap()
+        .temp_keywords
+        .push(KeywordAbility::Shroud);
+    game.invalidate_characteristics_cache();
+    resolve(&mut game);
+    assert_eq!(game.objects[&gear].attached_to, Some(old));
+
+    game.restore(pending.clone());
+    game.move_object(gear, Battlefield, Exile);
+    game.move_object(gear, Exile, Battlefield);
+    resolve(&mut game);
+    assert_eq!(game.objects[&gear].attached_to, None);
+    assert!(game.objects[&old].attachments.is_empty());
+    assert!(!game.has_keyword(old, KeywordAbility::Haste));
+
+    game.restore(pending);
+    resolve(&mut game);
+    assert_eq!(game.objects[&new].attachments, [gear]);
+    assert!(game.objects[&old].attachments.is_empty());
+    game.move_object(new, Battlefield, Exile);
+    assert_eq!(game.objects[&gear].attached_to, None);
+    assert!(game.objects[&new].attachments.is_empty());
+
+    // The independent untap ability survives loss of its source. An invalid
+    // declaration pays no tap cost, and a returned target is a new object.
+    let untap = Action::ActivateAbility {
+        object_id: old,
+        ability_index: 0,
+        targets: vec![Target::Object(foe)],
+    };
+    game.objects.get_mut(&old).unwrap().summoning_sick = false;
+    game.objects.get_mut(&foe).unwrap().tapped = true;
+    rules::apply_action(
+        &mut game,
+        &Action::ActivateAbility {
+            object_id: old,
+            ability_index: 0,
+            targets: vec![],
+        },
+    );
+    assert!(!game.objects[&old].tapped);
+    rules::apply_action(&mut game, &untap);
+    assert!(game.objects[&old].tapped);
+    let pending = game.snapshot();
+    game.move_object(old, Battlefield, Exile);
+    resolve(&mut game);
+    assert!(!game.objects[&foe].tapped);
+    game.restore(pending);
+    game.move_object(foe, Battlefield, Exile);
+    game.move_object(foe, Exile, Battlefield);
+    game.objects.get_mut(&foe).unwrap().tapped = true;
+    resolve(&mut game);
+    assert!(game.objects[&foe].tapped);
+}

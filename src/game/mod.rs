@@ -159,6 +159,11 @@ pub enum StackSource {
         source_id: ObjectId,
         ability_index: usize,
     },
+    TargetedActivation {
+        source: crate::rules::targeting::BattlefieldRef,
+        target: crate::rules::targeting::BattlefieldRef,
+        operation: crate::rules::targeting::TargetedOperation,
+    },
 }
 
 /// A resolved target.
@@ -679,6 +684,7 @@ impl GameState {
         // Stack — spells/abilities are public
         for entry in &self.stack {
             let source_id = match entry.source {
+                StackSource::TargetedActivation { source, .. } => source.id,
                 StackSource::Spell(id) => id,
                 StackSource::ActivatedAbility { source_id, .. } => source_id,
                 StackSource::TriggeredAbility { source_id, .. } => source_id,
@@ -1060,6 +1066,28 @@ impl GameState {
         obj_id
     }
 
+    pub(crate) fn can_equip_creature(&self, equipment: ObjectId, creature: ObjectId) -> bool {
+        self.get_characteristics(equipment).is_some_and(|c| !c.card_types.contains(&crate::card::CardType::Creature)
+            && c.subtypes.iter().any(|s| s.0 == "Equipment"))
+            && equipment != creature && self.battlefield.contains(&creature) && self.is_creature(creature)
+    }
+
+    pub(crate) fn detach(&mut self, attachment: ObjectId) {
+        if let Some(old) = self.objects.get_mut(&attachment).and_then(|i| i.attached_to.take()) {
+            if let Some(host) = self.objects.get_mut(&old) { host.attachments.retain(|&id| id != attachment); }
+            self.invalidate_characteristics_cache();
+        }
+    }
+
+    pub(crate) fn attach(&mut self, attachment: ObjectId, host: ObjectId) {
+        if attachment == host || !self.battlefield.contains(&attachment) || !self.battlefield.contains(&host) { return; }
+        self.detach(attachment);
+        self.objects.get_mut(&attachment).unwrap().attached_to = Some(host);
+        let attachments = &mut self.objects.get_mut(&host).unwrap().attachments;
+        if !attachments.contains(&attachment) { attachments.push(attachment); }
+        self.invalidate_characteristics_cache();
+    }
+
     /// Move a card instance from one zone to another.
     ///
     /// # Commander redirect (GTO simplification)
@@ -1110,6 +1138,9 @@ impl GameState {
         // When a permanent leaves the battlefield, move all cards exiled by it
         // to their owner's graveyard (e.g., Gustha's Scepter, Tidehollow Sculler).
         if from == ZoneType::Battlefield {
+            self.detach(obj_id);
+            let attachments = std::mem::take(&mut self.objects.get_mut(&obj_id).unwrap().attachments);
+            for attachment in attachments { self.detach(attachment); }
             let linked_exiles: Vec<(ObjectId, usize)> = self.players.iter().enumerate()
                 .flat_map(|(pi, p)| {
                     p.exile.iter()

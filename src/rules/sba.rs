@@ -400,15 +400,13 @@ pub(super) fn stabilize(state: &mut GameState) -> bool {
                         }
                         match inst.attached_to {
                             None => false,
-                            Some(target_id) => !state.battlefield.contains(&target_id),
+                            Some(target_id) => !state.can_equip_creature(id, target_id),
                         }
                     })
                     .collect();
                 for &id in &orphaned_equipment {
-                    if let Some(inst) = state.objects.get_mut(&id) {
-                        inst.attached_to = None;
-                        any_action = true;
-                    }
+                    state.detach(id);
+                    any_action = true;
                 }
             }
 

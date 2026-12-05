@@ -174,7 +174,7 @@ fn supported_definition(def: &CardDef) -> bool {
         && def
             .activated_abilities
             .iter()
-            .all(|a| a.sacrifice_cost.is_none() && a.life_cost == 0 && lowerable(&a.effect))
+            .all(|a| a.sacrifice_cost.is_none() && a.life_cost == 0 && (lowerable(&a.effect) || rules::targeting::TargetedOperation::from_effect(&a.effect).is_some()))
         && def.triggered_abilities.iter().all(|a| {
             matches!(
                 a.trigger,
@@ -199,7 +199,10 @@ fn supported_definition(def: &CardDef) -> bool {
         && def
             .static_abilities
             .iter()
-            .all(|a| matches!(a, StaticAbility::ExtraLandDrops { .. } | StaticAbility::AddBasicLandTypes { .. }))
+            .all(|a| matches!(a, StaticAbility::ExtraLandDrops { .. } | StaticAbility::AddBasicLandTypes { .. }
+                | StaticAbility::GrantKeyword { affected: crate::layers::AffectedObjects::AttachedTo,
+                    keyword: KeywordAbility::Haste | KeywordAbility::Shroud | KeywordAbility::Hexproof }))
+        && (def.equip_cost.is_none() || def.is_equipment())
         && def.keywords.iter().all(|keyword| {
             matches!(
                 keyword,

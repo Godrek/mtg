@@ -281,6 +281,7 @@ fn stack_entry_to_info(
     objects: &std::collections::HashMap<crate::card::ObjectId, &CardInstance>,
 ) -> StackInfo {
     let source_card_id = match entry.source {
+        StackSource::TargetedActivation { source, .. } => objects.get(&source.id).map_or(0, |inst| inst.card_def_id),
         StackSource::Spell(obj_id) => objects
             .get(&obj_id)
             .map(|inst| inst.card_def_id)

@@ -88,6 +88,12 @@ pub fn scenarios(
     compiled: Option<&CompiledFace>,
 ) -> Vec<Scenario> {
     let scenario = match card.oracle_id.as_str() {
+        "ca204b66-8d0c-431a-8d34-282f7c2d17da" => {
+            Some(ResourceScenario::Equipment { shroud: true })
+        }
+        "c8b143ad-43ec-4e0d-a440-e348daa31391" => {
+            Some(ResourceScenario::Equipment { shroud: false })
+        }
         AZUSA => Some(ResourceScenario::ExtraLand),
         "0895c9b7-ae7d-4bb3-af17-3b75deb50a25" | "0bc7f093-bef0-4f1a-852c-4b75ebf54838" => {
             Some(ResourceScenario::CommanderMana)
@@ -102,6 +108,7 @@ pub fn scenarios(
         let result = compiled.map(|face| strict_resource_scenario(face, scenario));
         return vec![Scenario {
             name: match scenario {
+                ResourceScenario::Equipment { .. } => "strict_equip_with_targeted_response",
                 ResourceScenario::ExtraLand => "strict_extra_land_limit",
                 ResourceScenario::CommanderMana => "strict_commander_color_choice",
                 ResourceScenario::GlobalForest => "strict_land_grants_itself_green",
@@ -248,6 +255,7 @@ fn apply(game: &mut GameState, action: Action) -> Result<(), &'static str> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResourceScenario {
+    Equipment { shroud: bool },
     ExtraLand,
     CommanderMana,
     GlobalForest,
@@ -267,10 +275,16 @@ fn strict_resource_scenario(
     })
     .compiled
     .ok_or("Forest did not compile")?;
+    let equipment = matches!(scenario, ResourceScenario::Equipment { .. });
     let commander = compile_face(OracleFace {
         name: "Scenario Commander",
         type_line: "Legendary Creature — Elf",
-        mana_cost: Some("{G}{U}"),
+        mana_cost: Some(if equipment { "{G}" } else { "{G}{U}" }),
+        oracle_text: if equipment {
+            "{1}: Untap target creature."
+        } else {
+            ""
+        },
         power: Some("1"),
         toughness: Some("1"),
         ..Default::default()
@@ -312,6 +326,20 @@ fn strict_resource_scenario(
             .copied()
             .find(|id| state.objects[id].card_def_id == subject);
         if let Some(id) = source.filter(|_| main && state.stack.is_empty()) {
+            if let ResourceScenario::Equipment { shroud } = scenario {
+                let host = state.players[0].commander_object_id.unwrap();
+                let opponent = state.players[1].commander_object_id.unwrap();
+                let equip = Action::Equip {
+                    equipment_id: id,
+                    target_id: host,
+                };
+                if actions.contains(&equip)
+                    && state.battlefield.contains(&opponent)
+                    && rules::can_auto_pay(state, 1, &ManaCost::new(1, 0, 0, 0, 0, 0), None)
+                {
+                    return strict_equip(&mut session, id, host, opponent, shroud);
+                }
+            }
             if scenario == ResourceScenario::GlobalForest {
                 let tap = Action::ActivateManaAbility {
                     object_id: id,
@@ -390,7 +418,8 @@ fn strict_resource_scenario(
         }
         let priority = |a: &Action| match a {
             Action::MulliganKeep => 0,
-            Action::CastCommander { .. } if main && land_permission => 1,
+            Action::CastCommander { .. } if (main && land_permission) || equipment => 1,
+            Action::PlayLand { .. } if equipment && actor == 1 => 2,
             Action::CastSpell { object_id, .. } | Action::PlayLand { object_id }
                 if main && state.objects[object_id].card_def_id == subject =>
             {
@@ -419,4 +448,79 @@ fn strict_resource_scenario(
             .map_err(|_| "Scenario command failed")?;
     }
     Err("Strict scenario exceeded action bound")
+}
+
+fn strict_equip(
+    game: &mut mtg_gto::session::StrictSession,
+    gear: u64,
+    host: u64,
+    opponent: u64,
+    shroud: bool,
+) -> Result<(), &'static str> {
+    use mtg_gto::{
+        card::KeywordAbility, game::Target, rules::targeting::can_target_permanent,
+        session::StrictError,
+    };
+    let equip = |target_id| Action::Equip {
+        equipment_id: gear,
+        target_id,
+    };
+    let revision = game.revision();
+    if game.apply_action(revision, 0, &equip(opponent)) != Err(StrictError::IllegalAction)
+        || revision != game.revision()
+    {
+        return Err("Equip accepted opponent's creature or changed revision");
+    }
+    let before = game.state().rules_events.len();
+    game.apply_action(revision, 0, &equip(host))
+        .map_err(|_| "Equip activation rejected")?;
+    let pending = game.state();
+    if pending.stack.len() != 1
+        || pending.objects[&gear].attached_to.is_some()
+        || pending.rules_events[before..]
+            .iter()
+            .filter(|e| e.kind == mtg_gto::events::RulesEventKind::TappedForMana)
+            .count()
+            != usize::from(!shroud)
+    {
+        return Err("Equipment cost, stack or pre-resolution attachment incorrect");
+    }
+    game.apply_action(game.revision(), 0, &Action::PassPriority)
+        .map_err(|_| "Response window missing")?;
+    let response = Action::ActivateAbility {
+        object_id: opponent,
+        ability_index: 0,
+        targets: vec![Target::Object(host)],
+    };
+    game.apply_action(game.revision(), 1, &response)
+        .map_err(|_| "Opponent could not respond to equip")?;
+    if game.state().stack.len() != 2 {
+        return Err("Response did not go above equip");
+    }
+    for _ in 0..4 {
+        game.apply_action(
+            game.revision(),
+            game.state().priority_player,
+            &Action::PassPriority,
+        )
+        .map_err(|_| "Cannot pass priority to resolve equipment scenario")?;
+    }
+    let state = game.state();
+    if !state.stack.is_empty()
+        || state.objects[&gear].attached_to != Some(host)
+        || !state.has_keyword(host, KeywordAbility::Haste)
+        || !state.has_keyword(
+            host,
+            if shroud {
+                KeywordAbility::Shroud
+            } else {
+                KeywordAbility::Hexproof
+            },
+        )
+        || can_target_permanent(state, host, 1)
+        || can_target_permanent(state, host, 0) == shroud
+    {
+        return Err("Resolved attachment has incorrect keywords or targeting");
+    }
+    Ok(())
 }

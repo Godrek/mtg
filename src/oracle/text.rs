@@ -267,7 +267,26 @@ fn basic_land_grant(text: Text<'_>) -> Option<StaticAbility> {
 }
 
 fn compile_single_ability(compiler: &mut Compiler<'_>, text: Text<'_>) {
-    if let Some(grant) = basic_land_grant(text) {
+    if let Some(cost) = text.strip_prefix("Equip ") {
+        if let Some(cost) = parse_mana_cost(cost.without_period()).filter(|_| compiler.definition.is_equipment() && compiler.definition.equip_cost.is_none()) {
+            compiler.oracle_ability(text, Ability::Equip(cost));
+        } else {
+            compiler.error(text, Capability::Activation, DiagnosticKind::Unsupported, "Expected a single fixed equip cost");
+        }
+    } else if let Some(grant) = text.strip_prefix("Equipped creature has ") {
+        for word in grant.without_period().split(" and ") {
+            let keyword = match word.to_ascii_lowercase().as_str() {
+                "haste" => crate::card::KeywordAbility::Haste,
+                "shroud" => crate::card::KeywordAbility::Shroud,
+                "hexproof" => crate::card::KeywordAbility::Hexproof,
+                _ => {
+                    compiler.error(grant, Capability::Keyword, DiagnosticKind::Unsupported, "Unsupported equipped keyword grant");
+                    return;
+                }
+            };
+            compiler.oracle_ability(text, Ability::Static(StaticAbility::GrantKeyword { keyword, affected: crate::layers::AffectedObjects::AttachedTo }));
+        }
+    } else if let Some(grant) = basic_land_grant(text) {
         compiler.oracle_ability(text, Ability::Static(grant));
     } else if text.is("{T}: Add one mana of any color in your commander's color identity") {
         for choice in Color::ALL.into_iter().map(Some).chain([None]) {
@@ -390,6 +409,16 @@ fn compile_activation(compiler: &mut Compiler<'_>, text: Text<'_>, cost: Text<'_
             DiagnosticKind::Unsupported,
             "Activation requires a tap or fixed generic mana cost with an optional tap",
         );
+    }
+    if body.is("Untap target creature") {
+        if let Some(cost) = mana {
+            compiler.oracle_ability(text, Ability::TargetedActivated(ActivatedAbility {
+                cost, requires_tap: tap, sacrifice_cost: None, life_cost: 0,
+                effect: Effect::UntapTarget { target: TargetSpec::AnyCreature },
+                description: compiler.face.oracle_text[text.span().start..text.span().end].to_owned(),
+            }));
+        }
+        return;
     }
     let effect = parse_body(compiler, body, "activation");
     if let (Some(cost_value), Some(effect)) = (mana, effect) {

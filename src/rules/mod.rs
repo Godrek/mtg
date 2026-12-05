@@ -8,6 +8,8 @@ pub use resolution::{lower_decision_program, respond_decision, valid_decision_bo
 mod sba;
 mod setup;
 mod tokens;
+pub mod targeting;
+use targeting::TargetedOperation;
 mod triggers;
 
 use rand::Rng;
@@ -233,7 +235,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             let ability = {
                 if !state.battlefield.contains(&obj_id) { return; }
                 let Some(inst) = state.objects.get(&obj_id) else { return; };
-                if inst.controller != player { return; }
+                if state.permanent_controller(obj_id) != player { return; }
                 let db = state.card_db();
                 let Some(def) = db.get(inst.card_def_id) else { return; };
                 def.activated_abilities.get(idx).cloned()
@@ -246,6 +248,10 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                     return;
                 }
                 let source_is_token = inst.is_token;
+                let targeted = if let Some(op) = TargetedOperation::from_effect(&ability.effect) {
+                    let Some((source, target)) = op.select(state, player, obj_id, targets) else { return };
+                    Some((op, source, target))
+                } else { None };
 
                 // Pay mana cost
                 let excluded=if ability.requires_tap {Some(obj_id)} else {None};
@@ -279,6 +285,10 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                     None => {}
                 }
 
+                if let Some((op, source, target)) = targeted {
+                    op.place(state, player, source, target);
+                    return;
+                }
                 let stack_id = state.new_stack_id();
                 let sacrificed_token = source_is_token && ability.sacrifice_cost == Some(SacrificeCost::SelfSacrifice);
                 if state.rules_v2.is_some() || sacrificed_token {
@@ -422,42 +432,16 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
         }
 
         Action::Equip { equipment_id, target_id } => {
-            let eq_id = *equipment_id;
-            let tgt_id = *target_id;
-            let player = state.priority_player;
-
-            // Pay equip cost
-            let equip_cost = {
-                let db = state.card_db();
-                let inst = &state.objects[&eq_id];
-                let def = db.get(inst.card_def_id).unwrap();
-                def.equip_cost.clone()
-            };
-            if let Some(cost) = equip_cost {
-                if !mana::pay_with_auto_tap(state, player, &cost, None) {
-                    return;
-                }
+            let actor = state.priority_player;
+            if actor != state.active_player || !state.phase.is_main_phase() || !state.stack.is_empty()
+                || !state.battlefield.contains(equipment_id) || state.permanent_controller(*equipment_id) != actor { return; }
+            let Some(cost) = state.card_db().get(state.objects[equipment_id].card_def_id)
+                .and_then(|def| def.equip_cost.clone()) else { return };
+            let op = TargetedOperation::AttachEquipment;
+            let Some((source, target)) = op.select(state, actor, *equipment_id, &[crate::game::Target::Object(*target_id)]) else { return };
+            if mana::pay_with_auto_tap(state, actor, &cost, None) {
+                op.place(state, actor, source, target);
             }
-
-            // Detach from previous creature (if any)
-            if let Some(old_target) = state.objects.get(&eq_id).and_then(|i| i.attached_to) {
-                if let Some(old_inst) = state.objects.get_mut(&old_target) {
-                    old_inst.attachments.retain(|&id| id != eq_id);
-                }
-            }
-
-            // Attach to new creature
-            if let Some(eq_inst) = state.objects.get_mut(&eq_id) {
-                eq_inst.attached_to = Some(tgt_id);
-            }
-            if let Some(tgt_inst) = state.objects.get_mut(&tgt_id) {
-                if !tgt_inst.attachments.contains(&eq_id) {
-                    tgt_inst.attachments.push(eq_id);
-                }
-            }
-
-            state.refresh_continuous_effects();
-            state.consecutive_passes = 0;
         }
 
         Action::ActivateLoyalty { object_id, ability_index } => {

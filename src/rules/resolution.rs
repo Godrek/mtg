@@ -7,6 +7,7 @@ fn stack_effect(state: &GameState, entry: &StackEntry) -> Option<crate::card::Ef
         return Some(effect.clone());
     }
     let (object, index) = match entry.source {
+        StackSource::TargetedActivation { .. } => return None,
         StackSource::Spell(id) => (id, 0),
         StackSource::ActivatedAbility {
             source_id,
@@ -32,7 +33,7 @@ fn stack_effect(state: &GameState, entry: &StackEntry) -> Option<crate::card::Ef
         {
             def.spell_effect.clone()
         }
-        StackSource::Spell(_) => None,
+        StackSource::Spell(_) | StackSource::TargetedActivation { .. } => None,
         StackSource::ActivatedAbility { .. } => def
             .activated_abilities
             .get(index)
@@ -115,6 +116,11 @@ pub(super) fn resolve_top_of_stack(state: &mut GameState) {
         None => return,
     };
 
+    if let StackSource::TargetedActivation { source, target, operation } = entry.source {
+        operation.resolve(state, entry.controller, source, target);
+        finish_resolution(state);
+        return;
+    }
     if let Some(execution) = &state.rules_v2 {
         let strict = execution.strict;
         state.resolving_v2 = true;
@@ -166,6 +172,7 @@ pub(super) fn resolve_top_of_stack(state: &mut GameState) {
         let source = match entry.source {
             StackSource::ActivatedAbility { source_id, .. }
             | StackSource::TriggeredAbility { source_id, .. } => source_id,
+            StackSource::TargetedActivation { .. } => unreachable!(),
             StackSource::Spell(id) => id,
         };
         super::effects::resolve_effect(
@@ -177,6 +184,7 @@ pub(super) fn resolve_top_of_stack(state: &mut GameState) {
         );
     } else {
         match entry.source {
+            StackSource::TargetedActivation { .. } => unreachable!(),
             StackSource::Spell(obj_id) => {
                 resolve_spell(state, obj_id, &entry.targets, entry.controller);
             }
@@ -258,15 +266,7 @@ fn enter_permanent(
     // Aura attachment: when an aura spell resolves, attach it to its target
     if def.is_aura() {
         if let Some(Target::Object(target_id)) = targets.first() {
-            // Set attachment relationship
-            if let Some(aura_inst) = state.objects.get_mut(&obj_id) {
-                aura_inst.attached_to = Some(*target_id);
-            }
-            if let Some(target_inst) = state.objects.get_mut(target_id) {
-                if !target_inst.attachments.contains(&obj_id) {
-                    target_inst.attachments.push(obj_id);
-                }
-            }
+            state.attach(obj_id, *target_id);
         }
     }
 

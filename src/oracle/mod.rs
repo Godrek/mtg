@@ -14,7 +14,7 @@ use serde::Serialize;
 use shared::{parse_type_line, split_type_line, type_word};
 use text::{compile_text, Text};
 
-pub const COMPILER_VERSION: &str = "3";
+pub const COMPILER_VERSION: &str = "4";
 pub const PROFILE: &str = "commander-goldfish-v2-r3";
 const MAX_FIELD_BYTES: usize = 16_384;
 
@@ -108,6 +108,8 @@ pub enum Ability {
     },
     Static(StaticAbility),
     EntersTapped,
+    Equip(ManaCost),
+    TargetedActivated(ActivatedAbility),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -305,7 +307,6 @@ impl Compiler<'_> {
                 matches!(
                     ty.0.as_str(),
                     "Aura"
-                        | "Equipment"
                         | "Fortification"
                         | "Vehicle"
                         | "Saga"
@@ -395,7 +396,8 @@ impl Compiler<'_> {
                         description: description.clone(),
                     }));
             }
-            Ability::Activated { ability, .. } => {
+            Ability::Equip(cost) => self.definition.equip_cost = Some(cost.clone()),
+            Ability::TargetedActivated(ability) | Ability::Activated { ability, .. } => {
                 self.definition.activated_abilities.push(ability.clone())
             }
             Ability::Static(ability) => self.definition.static_abilities.push(ability.clone()),

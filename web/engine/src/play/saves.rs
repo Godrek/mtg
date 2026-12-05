@@ -158,6 +158,19 @@ fn valid_rules_records(state: &GameState) -> bool {
         }
         let captured = state.stack_effects.get(&entry.id);
         let valid = match entry.source {
+            StackSource::TargetedActivation { source, target, operation } => {
+                use mtg_gto::rules::targeting::TargetedOperation;
+                let provides = |def: &CardDef| match operation {
+                    TargetedOperation::AttachEquipment => def.equip_cost.is_some(),
+                    op => def.activated_abilities.iter().any(|a| TargetedOperation::from_effect(&a.effect) == Some(op)),
+                };
+                captured.is_none() && source.id < state.next_object_id && target.id < state.next_object_id
+                    && entry.targets == [mtg_gto::game::Target::Object(target.id)]
+                    && state.objects.get(&target.id).is_none_or(|o| o.zone_change_count >= target.generation)
+                    && state.objects.get(&source.id).map_or_else(
+                        || state.card_db().cards.values().any(provides),
+                        |o| o.zone_change_count >= source.generation && state.card_db().get(o.card_def_id).is_some_and(provides))
+            }
             StackSource::Spell(id) => captured.is_none() && state.objects.contains_key(&id),
             StackSource::ActivatedAbility { source_id, ability_index } =>
                 valid_ability(source_id, ability_index, false, captured),

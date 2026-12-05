@@ -358,6 +358,7 @@ fn display_game_state(state: &GameState, db: &CardDatabase) {
         println!("Stack ({}):", state.stack.len());
         for (i, entry) in state.stack.iter().enumerate().rev() {
             let desc = match &entry.source {
+                mtg_gto::game::StackSource::TargetedActivation { .. } => mtg_gto::session::format_stack_entry(&state, entry, &db),
                 mtg_gto::game::StackSource::Spell(obj_id) => {
                     db.get(state.objects[obj_id].card_def_id)
                         .map(|d| format!("Spell: {}", d.name))

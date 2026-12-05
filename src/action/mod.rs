@@ -646,6 +646,14 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                     }
                     let excluded=if ability.requires_tap {Some(obj_id)} else {None};
                     if crate::rules::can_auto_pay(state,player,&ability.cost,excluded) {
+                        if let Some(op) = crate::rules::targeting::TargetedOperation::from_effect(&ability.effect) {
+                            for &id in &state.battlefield {
+                                if op.legal_target(state, player, id) {
+                                    actions.push(Action::ActivateAbility { object_id: obj_id, ability_index: i, targets: vec![Target::Object(id)] });
+                                }
+                            }
+                            continue;
+                        }
                         match &ability.effect {
                             Effect::ExileFromHandLinked => {
                                 // Generate one action per card in hand
@@ -719,11 +727,8 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                 if is_main && state.stack.is_empty() {
                     if let Some(ref equip_cost) = def.equip_cost {
                         if can_potentially_pay(state, player, equip_cost) {
-                            // Find all creatures we control that we could equip to
-                            let creatures = state.creatures_controlled_by(player);
-                            for &creature_id in &creatures {
-                                // Can't equip to itself; can equip to any creature we control
-                                if creature_id != obj_id {
+                            for &creature_id in &state.battlefield {
+                                if crate::rules::targeting::TargetedOperation::AttachEquipment.legal_target(state, player, creature_id) {
                                     actions.push(Action::Equip {
                                         equipment_id: obj_id,
                                         target_id: creature_id,
@@ -821,28 +826,10 @@ fn enumerate_targets_for_spell(
     };
 
     fn targets_for_spec(state: &GameState, caster: PlayerIndex, spec: &TargetSpec) -> Vec<Target> {
-        use crate::card::KeywordAbility;
+        use crate::rules::targeting::can_target_permanent;
 
         let db = state.card_db();
         let mut targets = Vec::new();
-
-        /// Check if a permanent can be targeted by a given player.
-        /// Hexproof: can't be targeted by opponents. Shroud: can't be targeted by anyone.
-        fn can_target_permanent(
-            state: &GameState,
-            obj_id: crate::card::ObjectId,
-            caster: PlayerIndex,
-        ) -> bool {
-            if state.has_keyword(obj_id, KeywordAbility::Shroud) {
-                return false;
-            }
-            if state.has_keyword(obj_id, KeywordAbility::Hexproof)
-                && state.objects[&obj_id].controller != caster
-            {
-                return false;
-            }
-            true
-        }
 
         match spec {
             TargetSpec::AnyCreature => {
