@@ -198,7 +198,8 @@ fn source_options(state: &GameState, player: PlayerIndex, excluded: Option<Objec
                 ManaAbility::TapForChoice(cs) => cs,
                 ManaAbility::TapForAny => &Color::ALL,
                 ManaAbility::TapForLegendaryColors => &legendary,
-                ManaAbility::TapForColorless | ManaAbility::TapForColorlessAmount(_) => &[],
+                ManaAbility::TapForColorless | ManaAbility::TapForColorlessAmount(_)
+                | ManaAbility::TapSacrificeForColor(_) => &[],
             };
             if matches!(ability, ManaAbility::TapForColorless | ManaAbility::TapForColorlessAmount(_)) {
                 let mut pool = ManaPool::empty();

@@ -1,7 +1,7 @@
 //! Versioned browser-local snapshots. Keep the JSON opaque to JavaScript so
 //! 64-bit card IDs (including generated tokens) are never rounded.
 use super::WebSession;
-use mtg_gto::{card::{sample, CardDef}, game::{GameState, GameFormat, Phase}, session::App};
+use mtg_gto::{card::{sample, CardDef}, game::{GameState, GameFormat, Phase, StackSource}, session::App};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::Arc};
 use wasm_bindgen::prelude::*;
@@ -12,6 +12,10 @@ const MAX_SAVE_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+    #[serde(default)]
+    revision: u32,
     state: GameState,
     generated_cards: Vec<CardDef>,
     actions_taken: u32,
@@ -22,8 +26,13 @@ pub(super) fn encode(game: &WebSession) -> Result<String,String> {
     let state = &game.app.state;
     if state.combo_registry.is_some() { return Err("Combo registry saves are not supported in M2.".into()); }
     let base = sample::build_sample_db();
-    let generated_cards = state.card_db().cards.values().filter(|def|base.get(def.id).is_none()).cloned().collect();
-    let snapshot=Snapshot {version:VERSION,state:state.clone(),generated_cards,
+    let mut generated_cards: Vec<_> = state.card_db().cards.values().filter(|def|base.get(def.id).is_none()).cloned().collect();
+    generated_cards.sort_by_key(|card| card.id);
+    let v2 = state.rules_v2.is_some();
+    let snapshot=Snapshot {
+        version: if v2 { 2 } else { VERSION },
+        fingerprint: v2.then(super::decision::fingerprint),
+        revision: game.revision, state:state.clone(),generated_cards,
         actions_taken:game.app.actions_taken,action_log:game.app.action_log.clone()};
     let encoded=serde_json::to_string(&snapshot).map_err(|e|e.to_string())?;
     if encoded.len()>MAX_SAVE_BYTES { return Err("Game snapshot exceeds 2 MiB.".into()); }
@@ -33,7 +42,12 @@ pub(super) fn encode(game: &WebSession) -> Result<String,String> {
 pub(super) fn decode(raw: &str) -> Result<WebSession,String> {
     if raw.len()>MAX_SAVE_BYTES { return Err("Save exceeds 2 MiB.".into()); }
     let snapshot:Snapshot=serde_json::from_str(raw).map_err(|e|format!("Invalid save: {}",e))?;
-    if snapshot.version!=VERSION { return Err("Unsupported save version.".into()); }
+    let v2 = snapshot.state.rules_v2.is_some();
+    match (snapshot.version, v2, snapshot.fingerprint.as_deref()) {
+        (VERSION, false, None) => {}
+        (2, true, Some(hash)) if hash == super::decision::fingerprint() => {}
+        _ => return Err("Unsupported save version or rules fingerprint.".into()),
+    }
     let mut state=snapshot.state;
     if state.format!=GameFormat::Commander || state.players.len()!=2
         || state.active_player>=2 || state.priority_player>=2 || state.turn_number==0
@@ -47,6 +61,13 @@ pub(super) fn decode(raw: &str) -> Result<WebSession,String> {
     for def in snapshot.generated_cards {
         if def.id & (1u64<<63)==0 || db.get(def.id).is_some() {
             return Err("Invalid or duplicate generated card definition.".into());
+        }
+        if v2 {
+            if let Some(expected) = mtg_gto::rules::predefined_artifact_definition(def.id) {
+                if serde_json::to_value(&def).ok() != serde_json::to_value(expected).ok() {
+                    return Err("Invalid saved artifact token definition.".into());
+                }
+            }
         }
         db.insert(def);
     }
@@ -80,12 +101,72 @@ pub(super) fn decode(raw: &str) -> Result<WebSession,String> {
     // reconstructs the transient cache; do not advance phases or replay actions.
     state.card_db=Some(Arc::new(db.clone()));
     for player in 0..state.players.len() { state.reconcile_land_plays(player); }
+    if v2 && !valid_rules_records(&state) {
+        return Err("Invalid saved event or stack payload.".into());
+    }
+    if !mtg_gto::rules::valid_decision_boundary(&state) {
+        return Err("Invalid saved decision continuation.".into());
+    }
     let mut app=App::new(state,db);
     app.actions_taken=snapshot.actions_taken;
     app.action_log=snapshot.action_log;
     if app.state.game_over { app.mode=mtg_gto::session::UiMode::GameOver; }
     // Undo history is intentionally session-local in M2.
-    Ok(WebSession {app,revision:0})
+    Ok(WebSession {app,revision: if v2 { snapshot.revision } else { 0 }})
+}
+
+fn valid_rules_records(state: &GameState) -> bool {
+    let players = state.players.len();
+    if state.rules_order_return.is_some_and(|p| p >= players)
+        || state.rules_events.iter().enumerate().any(|(index, event)| {
+            event.id != index as u64 + 1 || event.actor >= players
+                || event.batch == 0 || event.batch > event.id || event.object >= state.next_object_id
+        }) {
+        return false;
+    }
+    let valid_targets = |targets: &[mtg_gto::game::Target]| targets.iter().all(|target| match target {
+        mtg_gto::game::Target::Player(p) => *p < players,
+        mtg_gto::game::Target::Object(id) => *id < state.next_object_id,
+    });
+    // A token can cease to exist before its ability resolves. Its definition stays
+    // in the immutable database and the stack retains the ability's effect.
+    let valid_ability = |source, index: usize, triggered, captured: Option<&mtg_gto::card::Effect>| {
+        let matches = |def: &CardDef| {
+            let effect = if triggered {
+                def.triggered_abilities.get(index).map(|a| &a.effect)
+            } else {
+                def.activated_abilities.get(index).map(|a| &a.effect)
+                    .or_else(|| def.loyalty_abilities.get(index).map(|a| &a.effect))
+            };
+            effect.is_some_and(|effect| captured.is_none_or(|saved| saved == effect))
+        };
+        if let Some(object) = state.objects.get(&source) {
+            state.card_db().get(object.card_def_id).is_some_and(matches)
+        } else {
+            source < state.next_object_id && captured.is_some() && state.card_db().cards.values().any(matches)
+        }
+    };
+    if state.pending_triggers.iter().any(|t| !valid_targets(&t.targets)
+        || !valid_ability(t.source_id, t.ability_index, true, t.effect.as_ref())) {
+        return false;
+    }
+    let mut ids = HashSet::new();
+    for entry in state.stack.iter().chain(state.resolving_entry.iter()) {
+        if entry.id >= state.next_stack_id || !ids.insert(entry.id) || entry.controller >= players
+            || !valid_targets(&entry.targets) {
+            return false;
+        }
+        let captured = state.stack_effects.get(&entry.id);
+        let valid = match entry.source {
+            StackSource::Spell(id) => captured.is_none() && state.objects.contains_key(&id),
+            StackSource::ActivatedAbility { source_id, ability_index } =>
+                valid_ability(source_id, ability_index, false, captured),
+            StackSource::TriggeredAbility { source_id, ability_index } =>
+                valid_ability(source_id, ability_index, true, captured),
+        };
+        if !valid { return false; }
+    }
+    state.stack_effects.keys().all(|id| ids.contains(id))
 }
 
 #[wasm_bindgen]
@@ -96,7 +177,11 @@ impl WebSession {
     }
     #[wasm_bindgen(js_name = fromSave)]
     pub fn from_save(raw: &str) -> Result<WebSession,JsValue> {
-        decode(raw).map_err(|e|JsValue::from_str(&e))
+        let session = decode(raw).map_err(|e|JsValue::from_str(&e))?;
+        if session.app.state.rules_v2.is_some() {
+            return Err("Use fromRulesV2Save for a Rules V2 session".into());
+        }
+        Ok(session)
     }
 }
 

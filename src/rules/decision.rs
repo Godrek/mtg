@@ -1,9 +1,8 @@
-//! Opt-in resolution fixtures. The caller owns the game exclusively until resolution completes.
-use crate::card::{CardDef, CardType, ObjectId, Subtype, ZoneType};
+//! Serializable programs and continuations for opt-in stack resolution.
+use crate::card::{effects::PredefinedToken, ObjectId};
 use crate::game::{GameState, PlayerIndex};
 use crate::mana::Color;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Artifact {
@@ -13,6 +12,7 @@ pub enum Artifact {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Instruction {
+    Sequence(Vec<Instruction>),
     ChooseMode(Vec<Mode>),
     IfHandEmpty {
         empty: Vec<Instruction>,
@@ -53,10 +53,7 @@ pub struct Program {
 
 impl Program {
     pub fn fixture(id: u32) -> Option<Self> {
-        use crate::card::{
-            effects::{Condition, PredefinedToken},
-            Effect, TargetSpec,
-        };
+        use crate::card::{effects::Condition, Effect, TargetSpec};
         let effect = match id {
             1 => Effect::Modal {
                 choices: [PredefinedToken::Food, PredefinedToken::Treasure]
@@ -126,8 +123,50 @@ pub struct Execution {
 }
 
 impl Execution {
+    /// Verify that a serialized continuation is a reachable decision point in this program.
+    pub(crate) fn matches_program(&self, program: &Program) -> bool {
+        fn search(
+            body: &[Instruction],
+            tail: &mut Vec<Instruction>,
+            saved: &[Instruction],
+        ) -> bool {
+            let base = tail.len();
+            for op in body.iter().rev() {
+                match op {
+                    Instruction::Sequence(inner) if search(inner, tail, saved) => return true,
+                    Instruction::IfHandEmpty { empty, otherwise }
+                        if search(empty, tail, saved) || search(otherwise, tail, saved) =>
+                    {
+                        return true
+                    }
+                    Instruction::ChooseMode(modes)
+                        if modes.iter().any(|m| search(&m.body, tail, saved)) =>
+                    {
+                        return true
+                    }
+                    _ => {}
+                }
+                tail.push(op.clone());
+                if tail == saved {
+                    return true;
+                }
+            }
+            tail.truncate(base);
+            false
+        }
+        self.program == program.id && search(&program.body, &mut Vec::new(), &self.remaining)
+    }
+
     pub fn revision(&self) -> u32 {
         self.revision
+    }
+
+    pub fn is_pending(&self) -> bool {
+        !self.remaining.is_empty()
+    }
+
+    pub fn chooser(&self) -> PlayerIndex {
+        self.chooser
     }
 
     pub fn start(
@@ -140,7 +179,7 @@ impl Execution {
         if revision != self.revision {
             return Err(Error::Stale);
         }
-        if !self.remaining.is_empty() {
+        if self.is_pending() {
             return Err(Error::Busy);
         }
         if chooser >= game.players.len() || game.game_over || game.card_db.is_none() {
@@ -155,6 +194,7 @@ impl Execution {
                 *nodes += 1;
                 *nodes <= 256
                     && match op {
+                        Instruction::Sequence(body) => valid(body, depth + 1, nodes),
                         Instruction::ChooseMode(modes) => {
                             (1..=32).contains(&modes.len())
                                 && modes.iter().all(|m| {
@@ -258,7 +298,7 @@ impl Execution {
                 Some(Instruction::ChooseHandCard {
                     then: CardOperation::Discard,
                 }),
-            ) => game.move_object(card.object, ZoneType::Hand, ZoneType::Graveyard),
+            ) => super::discard_chosen(game, actor, card.object),
             _ => unreachable!("validated option"),
         }
         self.advance(game);
@@ -268,6 +308,7 @@ impl Execution {
     fn advance(&mut self, game: &mut GameState) {
         while let Some(op) = self.remaining.pop() {
             match op {
+                Instruction::Sequence(body) => self.remaining.extend(body.into_iter().rev()),
                 Instruction::IfHandEmpty { empty, otherwise } => {
                     let body = if game.players[self.chooser].hand.is_empty() {
                         empty
@@ -278,23 +319,11 @@ impl Execution {
                 }
                 Instruction::Draw => super::draw_cards(game, self.chooser, 1),
                 Instruction::Create(artifact) => {
-                    let name = format!("{artifact:?}");
-                    let id = match artifact {
-                        Artifact::Food => u64::MAX - 1,
-                        Artifact::Treasure => u64::MAX,
+                    let token = match artifact {
+                        Artifact::Food => PredefinedToken::Food,
+                        Artifact::Treasure => PredefinedToken::Treasure,
                     };
-                    let db = Arc::make_mut(game.card_db.as_mut().expect("validated database"));
-                    if db.get(id).is_none() {
-                        db.insert(CardDef {
-                            id,
-                            name: name.clone(),
-                            card_types: vec![CardType::Artifact],
-                            subtypes: vec![Subtype(name)],
-                            ..Default::default()
-                        });
-                    }
-                    let object = game.create_card_in_zone(id, self.chooser, ZoneType::Battlefield);
-                    game.objects.get_mut(&object).unwrap().is_token = true;
+                    super::tokens::create_predefined_token(game, &token, self.chooser);
                 }
                 Instruction::ChooseHandCard { .. }
                     if game.players[self.chooser].hand.is_empty() => {}

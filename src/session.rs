@@ -196,6 +196,12 @@ impl App {
         }
     }
 
+    /// Choices made through legacy action DTOs that also suspend the opt-in session.
+    pub fn action_chooser(&self) -> usize {
+        self.state.pending_tutor.as_ref().filter(|_| self.state.rules_v2.is_some())
+            .map_or(self.state.priority_player, |tutor| tutor.controller)
+    }
+
     /// Auto-advance: handle goldfish turns and auto-pass situations.
     pub fn auto_advance(&mut self) {
         let mut passes = 0;
@@ -204,8 +210,11 @@ impl App {
             && self.actions_taken < MAX_ACTIONS
             && passes < 200
         {
+            if self.state.rules_v2.as_ref().is_some_and(|execution| execution.is_pending()) {
+                break;
+            }
             // Fast-forward entire opponent turn without calling legal_actions().
-            if self.state.active_player != 0 {
+            if self.state.active_player != 0 && self.state.rules_v2.is_none() {
                 let ff = rules::fast_forward_goldfish_turn(&mut self.state);
                 self.actions_taken += ff;
                 passes += ff as usize;
@@ -215,6 +224,12 @@ impl App {
             let player = self.state.priority_player;
             let actions = legal_actions(&self.state);
 
+            if self.state.rules_v2.is_some()
+                && (self.state.pending_tutor.is_some() || actions.iter().any(|action| matches!(action,
+                    Action::OrderTriggers { .. } | Action::ChooseReplacementOrder { .. } | Action::Discard { .. })))
+            {
+                break;
+            }
             if actions.is_empty()
                 || (actions.len() == 1 && actions[0] == Action::PassPriority)
             {
@@ -250,12 +265,14 @@ impl App {
 
     /// Execute the chosen action index.
     pub fn execute_action(&mut self, idx: usize) {
-        if self.state.game_over || idx >= self.cached_actions.len() {
+        if self.state.game_over || idx >= self.cached_actions.len()
+            || self.state.rules_v2.as_ref().is_some_and(|execution| execution.is_pending())
+        {
             return;
         }
 
         let action = self.cached_actions[idx].clone();
-        let desc = format_action_rich(&self.state, &action, &self.db);
+        let desc = format_action_rich(&self.state, &action, self.state.card_db());
 
         self.undo_stack.push(self.state.clone());
         self.undo_action_counts.push(self.actions_taken);
@@ -270,7 +287,9 @@ impl App {
         rules::apply_action(&mut self.state, &action);
         self.actions_taken += 1;
 
-        rules::check_state_based_actions(&mut self.state);
+        if !self.state.rules_v2.as_ref().is_some_and(|execution| execution.is_pending()) {
+            rules::check_state_based_actions(&mut self.state);
+        }
 
         self.auto_advance();
 
@@ -279,8 +298,33 @@ impl App {
         }
     }
 
+    /// Submit one explicit resolution choice as its own undoable command.
+    pub fn respond_decision(
+        &mut self,
+        revision: u32,
+        actor: usize,
+        answer: rules::decision::Answer,
+    ) -> Result<(), rules::decision::Error> {
+        let checkpoint = self.state.clone();
+        rules::respond_decision(&mut self.state, revision, actor, answer)?;
+        self.undo_stack.push(checkpoint);
+        self.undo_action_counts.push(self.actions_taken);
+        self.actions_taken += 1;
+        self.action_log.push(format!("Player {} answered a resolution choice", actor + 1));
+        self.auto_advance();
+        Ok(())
+    }
+
     pub fn undo(&mut self) {
-        if let Some(prev) = self.undo_stack.pop() {
+        if let Some(mut prev) = self.undo_stack.pop() {
+            if let (Some(current), Some(checkpoint)) = (&self.state.rules_v2, &mut prev.rules_v2) {
+                let mut restored = current.clone();
+                if restored.restore_checkpoint(current.revision(), checkpoint.clone()).is_err() {
+                    self.undo_stack.push(prev);
+                    return;
+                }
+                *checkpoint = restored;
+            }
             self.state = prev;
             if let Some(last) = self.action_log.pop() {
                 self.status_log.push(format!("Undid: {}", last));
@@ -484,13 +528,16 @@ pub fn format_action_short(state: &GameState, action: &Action, db: &CardDatabase
             }
         }
         Action::ActivateManaAbility { object_id, ability_index } => {
+            let db = state.card_db();
             let name = card_name(state, *object_id, db);
             let inst = &state.objects[object_id];
-            let mana_desc = db.get(inst.card_def_id)
-                .and_then(|d| d.mana_abilities.get(*ability_index))
-                .map(|ma| format!("{:?}", ma))
-                .unwrap_or_else(|| "?".into());
-            format!("Tap: {} ({})", name, mana_desc)
+            match db.get(inst.card_def_id).and_then(|d| d.mana_abilities.get(*ability_index)) {
+                Some(crate::card::ManaAbility::TapSacrificeForColor(color)) => {
+                    format!("Tap and sacrifice {name} for {{{color}}}")
+                }
+                Some(ability) => format!("Tap: {name} ({ability:?})"),
+                None => format!("Tap: {name} (?)"),
+            }
         }
         Action::ActivateAbility { object_id, ability_index, targets } => {
             let name = card_name(state, *object_id, db);
@@ -637,6 +684,20 @@ pub fn load_preset(preset: &str) -> (GameState, CardDatabase) {
     let db = sample::build_sample_db();
     let (deck, commander, is_commander) = resolve_preset(preset);
     build_game(deck, commander, is_commander, db)
+}
+
+/// Start a reproducible opt-in Commander game, including opening hands and mulligans.
+pub fn load_rules_v2_preset(preset: &str, seed: u32) -> Option<(GameState, CardDatabase)> {
+    if !DECK_OPTIONS.iter().any(|option| option.key == preset) { return None; }
+    let (deck, commander, _) = resolve_preset(preset);
+    let commander = commander?;
+    let db = sample::build_sample_db();
+    let mut state = GameState::new_commander(2);
+    state.card_db = Some(Arc::new(db.clone()));
+    state.rules_v2 = Some(Default::default());
+    state.rules_rng = u64::from(seed);
+    rules::setup_commander_game(&mut state, &deck, &deck, commander, commander);
+    Some((state, db))
 }
 
 pub fn load_game(args: &[String]) -> (GameState, CardDatabase) {

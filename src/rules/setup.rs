@@ -187,8 +187,6 @@ pub fn setup_commander_game(
     commander0: crate::card::CardId,
     commander1: crate::card::CardId,
 ) {
-    let mut rng = rand::thread_rng();
-
     // Record commander designations
     state.players[0].commander_card_id = Some(commander0);
     state.players[1].commander_card_id = Some(commander1);
@@ -205,8 +203,8 @@ pub fn setup_commander_game(
             lib0.push(state.create_card_in_zone(card_id, 0, ZoneType::Library));
         }
     }
-    lib0.shuffle(&mut rng);
     state.players[0].library = lib0;
+    super::shuffle_library(state, 0);
 
     // Player 1: same
     let mut lib1 = Vec::new();
@@ -220,8 +218,8 @@ pub fn setup_commander_game(
             lib1.push(state.create_card_in_zone(card_id, 1, ZoneType::Library));
         }
     }
-    lib1.shuffle(&mut rng);
     state.players[1].library = lib1;
+    super::shuffle_library(state, 1);
 
     // Draw opening hands (7 cards each)
     super::draw_cards(state, 0, 7);

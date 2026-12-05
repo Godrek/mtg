@@ -222,6 +222,9 @@ pub const MAX_MULLIGANS: u32 = 4;
 fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<Action> {
     use crate::game::Phase;
 
+    if state.rules_v2.as_ref().is_some_and(|exec| exec.is_pending()) {
+        return Vec::new();
+    }
     let player = state.priority_player;
     let mut actions = Vec::new();
 
@@ -260,7 +263,8 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
     // When a player controls multiple simultaneous triggers, they must choose the
     // order to place them on the stack. This is a real strategic decision that
     // MCCFR must be able to observe and optimize over.
-    if !state.pending_triggers.is_empty() {
+    let awaiting_placement = state.rules_v2.is_none() || state.rules_order_return.is_some();
+    if awaiting_placement && !state.pending_triggers.is_empty() {
         let player_triggers: Vec<&crate::game::PendingTrigger> = state
             .pending_triggers
             .iter()
@@ -273,8 +277,16 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                 .map(|t| (t.source_id, t.ability_index))
                 .collect();
 
-            for perm in generate_permutations(&keys) {
-                actions.push(Action::OrderTriggers { ordering: perm });
+            if state.rules_v2.is_some() && keys.len() > 6 {
+                // Order large groups incrementally to keep every choice available.
+                for key in keys {
+                    let action = Action::OrderTriggers { ordering: vec![key] };
+                    if !actions.contains(&action) { actions.push(action); }
+                }
+            } else {
+                for ordering in generate_permutations(&keys) {
+                    actions.push(Action::OrderTriggers { ordering });
+                }
             }
             actions.push(Action::Concede);
             return actions;
@@ -287,17 +299,17 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
     if let Some(ref pending) = state.pending_tutor {
         let tutor_controller = pending.controller;
         let available = tutor_target_actions(state, tutor_controller);
-        if available.is_empty() {
-            // No valid targets in library — "fail to find" (pass clears it)
+        if available.is_empty() || (state.rules_v2.is_some() && !pending.subtype_filter.is_empty()) {
+            // A search for a specified quality in a hidden zone may fail to find.
             actions.push(Action::PassPriority);
-        } else {
-            actions.extend(available);
         }
+        actions.extend(available);
         actions.push(Action::Concede);
         return actions;
     }
 
     let forced_discard = state.phase == Phase::Cleanup
+        && !state.rules_cleanup_priority
         && player == state.active_player
         && state.players[player].hand.len() > 7;
 
@@ -335,7 +347,7 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                     && !state.has_keyword(id, KeywordAbility::Defender)
             })
         };
-        if dominated_combat || no_attackers_precombat {
+        if state.rules_v2.is_none() && (dominated_combat || no_attackers_precombat) {
             actions.push(Action::EndTurn);
         }
     }
@@ -628,7 +640,8 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                 };
 
                 for (i, ability) in def.activated_abilities.iter().enumerate() {
-                    if ability.requires_tap && inst.tapped {
+                    if ability.requires_tap && (inst.tapped || (inst.summoning_sick
+                        && state.is_creature(obj_id) && !state.has_keyword(obj_id, KeywordAbility::Haste))) {
                         continue;
                     }
                     let excluded=if ability.requires_tap {Some(obj_id)} else {None};
@@ -669,7 +682,7 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
 
                 // Mana abilities (tap abilities that don't use the stack)
                 if !inst.tapped && !def.mana_abilities.is_empty()
-                    && (!def.is_creature() || !inst.summoning_sick || state.has_keyword(obj_id, KeywordAbility::Haste)) {
+                    && (!inst.summoning_sick || !state.is_creature(obj_id) || state.has_keyword(obj_id, KeywordAbility::Haste)) {
                     for (i, ma) in def.mana_abilities.iter().enumerate() {
                         // Skip conditional mana abilities that can't produce mana
                         if matches!(ma, ManaAbility::TapForLegendaryColors) {

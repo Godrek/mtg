@@ -32,6 +32,29 @@
 use crate::card::ObjectId;
 use crate::game::{GameState, PlayerIndex, Target};
 
+/// Committed rules facts for the migrated paths. IDs are local to a game branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RulesEventKind {
+    LandPlayed,
+    LandEntered,
+    SpellCast,
+    CardDiscarded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RulesEvent {
+    pub id: u64,
+    /// Facts from one action or instruction share the first event's ID.
+    pub batch: u64,
+    pub kind: RulesEventKind,
+    pub actor: PlayerIndex,
+    pub object: ObjectId,
+    /// Object generation following the committed change of zone.
+    pub generation: u32,
+    pub from: crate::card::ZoneType,
+    pub to: crate::card::ZoneType,
+}
+
 /// A counter type placed on permanents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CounterType {

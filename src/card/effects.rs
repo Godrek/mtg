@@ -497,9 +497,9 @@ pub enum Condition {
 /// Predefined token types used across many cards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PredefinedToken {
-    /// 0/0 artifact — sacrifice, add one mana of any color (simplified: adds colorless).
+    /// Artifact — tap and sacrifice to add one mana of any color.
     Treasure,
-    /// 0/0 artifact — sacrifice, gain 3 life.
+    /// Artifact — pay {2}, tap, and sacrifice to gain 3 life.
     Food,
     /// 0/0 artifact — sacrifice, draw a card.
     Clue,
@@ -522,7 +522,8 @@ pub enum PredefinedToken {
 }
 
 impl PredefinedToken {
-    /// Convert a predefined token type into a concrete TokenDef.
+    /// Return the basic token characteristics. The resolver supplies artifact
+    /// types and abilities for Food and Treasure.
     pub fn to_token_def(&self) -> TokenDef {
         match self {
             PredefinedToken::Treasure => TokenDef {

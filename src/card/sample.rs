@@ -6408,7 +6408,6 @@ pub fn build_sample_db() -> CardDatabase {
     // Tireless Provisioner {2}{G}
     // Creature — Elf Scout 3/2
     // Landfall — create a Treasure token or a Food token.
-    // Simplified: Landfall → create Treasure
     db.insert(CardDef {
         id: ids::TIRELESS_PROVISIONER,
         name: "Tireless Provisioner".into(),
@@ -6420,8 +6419,12 @@ pub fn build_sample_db() -> CardDatabase {
         triggered_abilities: vec![
             TriggeredAbility {
                 trigger: TriggerCondition::ALandYouControlEnters,
-                effect: Effect::CreatePredefinedToken { token_type: PredefinedToken::Treasure, count: 1 },
-                description: "Landfall — Whenever a land enters the battlefield under your control, create a Treasure token.".into(),
+                effect: Effect::Modal {
+                    choices: [PredefinedToken::Treasure, PredefinedToken::Food]
+                        .into_iter().map(|token_type| Effect::CreatePredefinedToken { token_type, count: 1 }).collect(),
+                    choose_count: 1,
+                },
+                description: "Landfall — Whenever a land enters the battlefield under your control, create a Treasure token or a Food token.".into(),
             },
         ],
         oracle_text: "Landfall — Whenever a land enters the battlefield under your control, create a Treasure token or a Food token.".into(),

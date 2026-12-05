@@ -63,9 +63,11 @@ pub enum ManaAbility {
     /// planeswalkers you control (Mox Amber). Produces nothing if you
     /// control no legendary creature or planeswalker.
     TapForLegendaryColors,
+    /// Tap and sacrifice the source to add one mana of the given color.
+    TapSacrificeForColor(Color),
 }
 
-/// An activated ability (non-mana).
+/// An activated ability that uses the stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivatedAbility {
     pub cost: ManaCost,

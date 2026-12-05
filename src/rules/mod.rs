@@ -4,7 +4,7 @@ mod effects;
 mod mana;
 mod phases;
 mod resolution;
-pub use resolution::lower_decision_program;
+pub use resolution::{lower_decision_program, respond_decision, valid_decision_boundary};
 mod sba;
 mod setup;
 mod tokens;
@@ -14,7 +14,7 @@ use rand::Rng;
 
 use crate::action::Action;
 use crate::card::{CardType, KeywordAbility, ManaAbility, ObjectId, SacrificeCost, TriggerCondition, ZoneType};
-use crate::events::{GameEvent, Zone};
+use crate::events::{GameEvent, RulesEvent, RulesEventKind, Zone};
 use crate::game::{GameState, Phase, PlayerIndex, StackEntry, StackSource};
 use crate::mana::Color;
 
@@ -24,9 +24,13 @@ pub use sba::check_state_based_actions;
 pub use triggers::fire_triggers;
 pub use setup::{setup_game, setup_game_seeded, setup_commander_game, setup_commander_game_seeded, setup_commander_game_with_partners, set_tutor_targets, reshuffle_opening_hand, validate_commander_deck, validate_commander_deck_with_partner};
 pub(crate) use tokens::create_token_from_combo;
+pub use tokens::predefined_artifact_definition;
 
 /// Apply an action to the game state, advancing it.
 pub fn apply_action(state: &mut GameState, action: &Action) {
+    if state.rules_v2.is_some() && !crate::action::legal_actions(state).contains(action) {
+        return;
+    }
     // Legacy snapshots must establish a baseline before any battlefield change.
     if state.players[state.active_player].land_plays_static_bonus.is_none() {
         state.reconcile_land_plays(state.active_player);
@@ -35,12 +39,17 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
         Action::PassPriority => {
             // If there's a pending tutor, passing means "fail to find" —
             // clear it and return without advancing priority normally.
-            if state.pending_tutor.is_some() {
-                state.pending_tutor = None;
+            if let Some(pending) = state.pending_tutor.take() {
+                if state.rules_v2.is_some() && !pending.subtype_filter.is_empty() {
+                    shuffle_library(state, pending.controller);
+                }
+                if state.rules_v2.is_some() {
+                    sba::check_state_based_actions(state);
+                }
                 return;
             }
 
-            if state.phase == Phase::Cleanup
+            if state.phase == Phase::Cleanup && !state.rules_cleanup_priority
                 && state.players[state.active_player].hand.len() > 7
             {
                 debug_assert!(
@@ -68,62 +77,43 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                 return;
             }
 
-            state.move_object(*object_id, ZoneType::Hand, ZoneType::Graveyard);
             state.consecutive_passes = 0;
             state.priority_player = player;
-
-            // Fire discard triggers (e.g., Monument to Endurance)
-            triggers::check_triggers(state, TriggerCondition::YouDiscardACard, None);
-            let _ = triggers::flush_triggers(state);
-
-            if state.players[player].hand.len() <= 7 {
+            discard_chosen(state, player, *object_id);
+            let finished_discarding = state.players[player].hand.len() <= 7;
+            if state.rules_v2.is_none() {
+                let _ = triggers::flush_triggers(state);
+            }
+            if finished_discarding {
                 phases::finalize_cleanup(state);
             }
         }
 
-        Action::PlayLand { object_id } => {
-            let obj_id = *object_id;
+        Action::PlayLand { object_id } | Action::PlayLandFromGraveyard { object_id } => {
+            let id = *object_id;
             let player = state.priority_player;
+            let from = if matches!(action, Action::PlayLandFromGraveyard { .. }) {
+                ZoneType::Graveyard
+            } else {
+                ZoneType::Hand
+            };
             if player != state.active_player || !state.phase.is_main_phase()
                 || !state.stack.is_empty() || !state.spend_land_play(player) {
                 return;
             }
-            state.move_object(obj_id, ZoneType::Hand, ZoneType::Battlefield);
-            // Lands enter untapped by default (we'd check for "enters tapped" later)
-            if let Some(inst) = state.objects.get_mut(&obj_id) {
-                inst.tapped = false;
-                inst.summoning_sick = false; // lands don't have summoning sickness
+            if state.rules_v2.is_some() {
+                enter_land(state, player, id, from, true);
+            } else {
+                state.move_object(id, from, ZoneType::Battlefield);
+                if let Some(inst) = state.objects.get_mut(&id) {
+                    inst.tapped = false;
+                    inst.summoning_sick = false;
+                }
+                state.refresh_continuous_effects();
+                let _ = triggers::fire_triggers(state, TriggerCondition::EntersBattlefield, Some(id));
+                triggers::check_triggers(state, TriggerCondition::ALandYouControlEnters, None);
+                triggers::check_triggers(state, TriggerCondition::YouPlayALand, None);
             }
-            state.refresh_continuous_effects();
-            // Fire ETB triggers on the land itself (e.g., Mystic Sanctuary)
-            let _ = triggers::fire_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
-            // Fire landfall triggers on all permanents
-            triggers::check_triggers(state, TriggerCondition::ALandYouControlEnters, None);
-            // Fire "whenever you play a land" triggers
-            triggers::check_triggers(state, TriggerCondition::YouPlayALand, None);
-            let _ = triggers::flush_triggers(state);
-            state.consecutive_passes = 0;
-        }
-
-        Action::PlayLandFromGraveyard { object_id } => {
-            let obj_id = *object_id;
-            let player = state.priority_player;
-            if player != state.active_player || !state.phase.is_main_phase()
-                || !state.stack.is_empty() || !state.spend_land_play(player) {
-                return;
-            }
-            state.move_object(obj_id, ZoneType::Graveyard, ZoneType::Battlefield);
-            if let Some(inst) = state.objects.get_mut(&obj_id) {
-                inst.tapped = false;
-                inst.summoning_sick = false;
-            }
-            state.refresh_continuous_effects();
-            // Fire ETB triggers on the land itself
-            let _ = triggers::fire_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
-            // Fire landfall triggers on all permanents
-            triggers::check_triggers(state, TriggerCondition::ALandYouControlEnters, None);
-            // Fire "whenever you play a land" triggers
-            triggers::check_triggers(state, TriggerCondition::YouPlayALand, None);
             let _ = triggers::flush_triggers(state);
             state.consecutive_passes = 0;
         }
@@ -141,29 +131,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             }
 
             // Move to stack
-            let stack_id = state.new_stack_id();
-            state.stack.push(StackEntry {
-                id: stack_id,
-                source: StackSource::Spell(obj_id),
-                controller: player,
-                targets: targets.clone(),
-            });
-            // Remove from hand (but don't put in a zone yet — it's on the stack)
-            state.players[player].hand.retain(|&id| id != obj_id);
-
-            state.emit_event(GameEvent::SpellCast {
-                object: obj_id,
-                controller: player,
-            });
-            state.emit_event(GameEvent::ZoneChange {
-                object: obj_id,
-                from: Zone::Hand,
-                to: Zone::Stack,
-            });
-
-            // Fire spell-cast triggers (YouCastSpell, OpponentCastsSpell, etc.)
-            triggers::fire_spell_cast_triggers(state, player, is_creature);
-
+            commit_cast(state, player, obj_id, ZoneType::Hand, targets, is_creature);
             state.consecutive_passes = 0;
         }
 
@@ -179,14 +147,14 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             if !state.battlefield.contains(&obj_id) { return; }
             let Some(inst) = state.objects.get(&obj_id) else { return; };
             if inst.controller != player || inst.tapped { return; }
-            if state.card_db().get(inst.card_def_id).is_some_and(|d|d.is_creature())
-                && inst.summoning_sick && !state.has_keyword(obj_id, KeywordAbility::Haste) { return; }
+            if inst.summoning_sick && state.is_creature(obj_id)
+                && !state.has_keyword(obj_id, KeywordAbility::Haste) { return; }
 
             // Read mana ability and source properties in one borrow scope
             let (ma, source_is_nonland, source_is_swamp) = {
                 let db = state.card_db();
                 let inst = &state.objects[&obj_id];
-                let def = db.get(inst.card_def_id).unwrap();
+                let Some(def) = db.get(inst.card_def_id) else { return; };
                 (
                     def.mana_abilities.get(idx).cloned(),
                     !def.card_types.contains(&CardType::Land),
@@ -195,8 +163,14 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             };
 
             if let Some(ma) = ma {
+                state.objects.get_mut(&obj_id).expect("checked mana source").tapped = true;
+                if matches!(ma, ManaAbility::TapSacrificeForColor(_)) {
+                    state.move_object(obj_id, ZoneType::Battlefield, ZoneType::Graveyard);
+                    state.refresh_continuous_effects();
+                    state.consecutive_passes = 0;
+                }
                 match &ma {
-                    ManaAbility::TapForColor(color) => {
+                    ManaAbility::TapForColor(color) | ManaAbility::TapSacrificeForColor(color) => {
                         state.players[player].mana_pool.add_color(*color, 1);
                     }
                     ManaAbility::TapForColorless => {
@@ -240,11 +214,6 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                     }
                 }
             }
-
-            // Tap the permanent
-            if let Some(inst) = state.objects.get_mut(&obj_id) {
-                inst.tapped = true;
-            }
         }
 
         Action::ActivateAbility {
@@ -258,13 +227,22 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
 
             // Clone ability info to avoid borrow conflict
             let ability = {
+                if !state.battlefield.contains(&obj_id) { return; }
+                let Some(inst) = state.objects.get(&obj_id) else { return; };
+                if inst.controller != player { return; }
                 let db = state.card_db();
-                let inst = &state.objects[&obj_id];
-                let def = db.get(inst.card_def_id).unwrap();
+                let Some(def) = db.get(inst.card_def_id) else { return; };
                 def.activated_abilities.get(idx).cloned()
             };
 
             if let Some(ability) = ability {
+                let inst = &state.objects[&obj_id];
+                if ability.requires_tap && (inst.tapped || (inst.summoning_sick
+                    && state.is_creature(obj_id) && !state.has_keyword(obj_id, KeywordAbility::Haste))) {
+                    return;
+                }
+                let source_is_token = inst.is_token;
+
                 // Pay mana cost
                 let excluded=if ability.requires_tap {Some(obj_id)} else {None};
                 if !mana::pay_with_auto_tap(state, player, &ability.cost, excluded) {
@@ -298,6 +276,11 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                 }
 
                 let stack_id = state.new_stack_id();
+                let sacrificed_token = source_is_token && ability.sacrifice_cost == Some(SacrificeCost::SelfSacrifice);
+                if state.rules_v2.is_some() || sacrificed_token {
+                    state.stack_effects.insert(stack_id, ability.effect);
+                }
+                if sacrificed_token { state.refresh_continuous_effects(); }
                 state.stack.push(StackEntry {
                     id: stack_id,
                     source: StackSource::ActivatedAbility {
@@ -403,8 +386,8 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                 }
             }
 
-            // Continue flushing remaining triggers (the other player's).
-            let _ = triggers::flush_triggers(state);
+            // The SBA pass preceding this ordering decision has already finished.
+            let _ = triggers::flush_stable_triggers(state);
         }
 
         Action::CastCommander { object_id, targets } => {
@@ -430,29 +413,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             }
 
             // Move to stack
-            let stack_id = state.new_stack_id();
-            state.stack.push(StackEntry {
-                id: stack_id,
-                source: StackSource::Spell(obj_id),
-                controller: player,
-                targets: targets.clone(),
-            });
-            // Remove from command zone
-            state.players[player].command_zone.retain(|&id| id != obj_id);
-
-            state.emit_event(GameEvent::SpellCast {
-                object: obj_id,
-                controller: player,
-            });
-            state.emit_event(GameEvent::ZoneChange {
-                object: obj_id,
-                from: Zone::Command,
-                to: Zone::Stack,
-            });
-
-            // Fire spell-cast triggers (YouCastSpell, OpponentCastsSpell, etc.)
-            triggers::fire_spell_cast_triggers(state, player, is_creature);
-
+            commit_cast(state, player, obj_id, ZoneType::Command, targets, is_creature);
             state.consecutive_passes = 0;
         }
 
@@ -583,26 +544,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             }
 
             // Move to stack from graveyard
-            let stack_id = state.new_stack_id();
-            state.stack.push(StackEntry {
-                id: stack_id,
-                source: StackSource::Spell(obj_id),
-                controller: player,
-                targets: targets.clone(),
-            });
-            state.players[player].graveyard.retain(|&id| id != obj_id);
-
-            state.emit_event(GameEvent::SpellCast {
-                object: obj_id,
-                controller: player,
-            });
-            state.emit_event(GameEvent::ZoneChange {
-                object: obj_id,
-                from: Zone::Graveyard,
-                to: Zone::Stack,
-            });
-
-            triggers::fire_spell_cast_triggers(state, player, is_creature);
+            commit_cast(state, player, obj_id, ZoneType::Graveyard, targets, is_creature);
             state.consecutive_passes = 0;
         }
 
@@ -630,11 +572,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             for obj_id in hand {
                 state.players[player].library.push(obj_id);
             }
-            {
-                use rand::seq::SliceRandom;
-                let mut rng = rand::thread_rng();
-                state.players[player].library.shuffle(&mut rng);
-            }
+            shuffle_library(state, player);
             // Draw 7 new cards
             draw_cards(state, player, 7);
             state.players[player].mulligan_count += 1;
@@ -661,8 +599,14 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                     .iter()
                     .position(|&obj_id| state.objects[&obj_id].card_def_id == *card_id)
                 {
-                    let obj_id = state.players[player].library.remove(pos);
-                    state.move_object(obj_id, ZoneType::Library, destination);
+                    let obj_id = state.players[player].library[pos];
+                    move_search_result(state, player, obj_id, destination);
+                    if state.rules_v2.is_some() && !pending.subtype_filter.is_empty() {
+                        shuffle_library(state, player);
+                    }
+                    if state.rules_v2.is_some() {
+                        let _ = triggers::flush_triggers(state);
+                    }
                 }
             }
         }
@@ -699,6 +643,110 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             fast_forward_end_of_turn(state);
         }
 
+    }
+}
+
+fn is_land_card(state: &GameState, object: ObjectId) -> bool {
+    state.objects.get(&object)
+        .and_then(|inst| state.card_db().get(inst.card_def_id))
+        .is_some_and(|def| def.is_land())
+}
+
+fn record_event(
+    state: &mut GameState, kind: RulesEventKind, actor: PlayerIndex, object: ObjectId,
+    from: ZoneType, to: ZoneType, batch: Option<u64>,
+) -> u64 {
+    let id = state.rules_events.len() as u64 + 1;
+    let event = RulesEvent {
+        id,
+        batch: batch.unwrap_or(id),
+        kind,
+        actor,
+        object,
+        generation: state.objects[&object].zone_change_count,
+        from,
+        to,
+    };
+    triggers::dispatch(state, event);
+    id
+}
+
+fn enter_land(state: &mut GameState, player: PlayerIndex, id: ObjectId, from: ZoneType, played: bool) {
+    state.move_object(id, from, ZoneType::Battlefield);
+    state.objects.get_mut(&id).unwrap().controller = player;
+    state.apply_etb_replacements(id);
+    state.refresh_continuous_effects();
+    let batch = played.then(|| record_event(state, RulesEventKind::LandPlayed, player, id, from, ZoneType::Battlefield, None));
+    record_event(state, RulesEventKind::LandEntered, player, id, from, ZoneType::Battlefield, batch);
+}
+
+fn move_search_result(state: &mut GameState, player: PlayerIndex, id: ObjectId, destination: ZoneType) {
+    if state.rules_v2.is_some() && destination == ZoneType::Battlefield && is_land_card(state, id) {
+        enter_land(state, player, id, ZoneType::Library, false);
+    } else {
+        state.move_object(id, ZoneType::Library, destination);
+    }
+}
+
+fn shuffle_library(state: &mut GameState, player: PlayerIndex) {
+    use rand::{seq::SliceRandom, RngCore, SeedableRng};
+    if state.rules_v2.is_none() {
+        state.players[player].library.shuffle(&mut rand::thread_rng());
+        return;
+    }
+    let mut rng = rand::rngs::StdRng::seed_from_u64(state.rules_rng);
+    let library = &mut state.players[player].library;
+    // Fixed-width sampling gives native and WASM the same permutation.
+    for end in (1..library.len()).rev() {
+        let pick = rng.gen_range(0..=end as u32);
+        library.swap(end, pick as usize);
+    }
+    state.rules_rng = rng.next_u64();
+}
+
+fn commit_cast(
+    state: &mut GameState, player: PlayerIndex, object: ObjectId, from: ZoneType,
+    targets: &[crate::game::Target], is_creature: bool,
+) {
+    if state.rules_v2.is_some() {
+        state.move_object(object, from, ZoneType::Stack);
+    } else {
+        let zone = match from {
+            ZoneType::Hand => &mut state.players[player].hand,
+            ZoneType::Command => &mut state.players[player].command_zone,
+            ZoneType::Graveyard => &mut state.players[player].graveyard,
+            _ => unreachable!("unsupported casting zone"),
+        };
+        zone.retain(|&id| id != object);
+    }
+    let id = state.new_stack_id();
+    state.stack.push(StackEntry {
+        id,
+        source: StackSource::Spell(object),
+        controller: player,
+        targets: targets.to_vec(),
+    });
+    state.emit_event(GameEvent::SpellCast { object, controller: player });
+    if state.rules_v2.is_some() {
+        record_event(state, RulesEventKind::SpellCast, player, object, from, ZoneType::Stack, None);
+    } else {
+        state.emit_event(GameEvent::ZoneChange { object, from: from.into(), to: Zone::Stack });
+    }
+    triggers::finish_cast(state, player, is_creature);
+}
+
+/// Commit a previously validated discard and collect its watchers.
+pub(super) fn discard_chosen(state: &mut GameState, player: PlayerIndex, object: ObjectId) {
+    state.move_object(object, ZoneType::Hand, ZoneType::Graveyard);
+    if state.rules_v2.is_some() {
+        let to = if state.players[state.objects[&object].owner].command_zone.contains(&object) {
+            ZoneType::Command
+        } else {
+            ZoneType::Graveyard
+        };
+        record_event(state, RulesEventKind::CardDiscarded, player, object, ZoneType::Hand, to, None);
+    } else {
+        triggers::check_triggers(state, TriggerCondition::YouDiscardACard, None);
     }
 }
 
@@ -828,16 +876,22 @@ pub fn draw_cards(state: &mut GameState, player: PlayerIndex, count: usize) {
 
 /// Discard random cards from a player's hand.
 fn discard_random(state: &mut GameState, player: PlayerIndex, count: usize) {
-    let mut rng = rand::thread_rng();
+    use rand::{RngCore, SeedableRng};
     for _ in 0..count {
         if state.players[player].hand.is_empty() {
             break;
         }
-        let idx = rng.gen_range(0..state.players[player].hand.len());
-        let obj_id = state.players[player].hand.remove(idx);
-        state.players[player].graveyard.push(obj_id);
-        // Fire discard triggers (e.g., Monument to Endurance)
-        triggers::check_triggers(state, TriggerCondition::YouDiscardACard, None);
+        if state.rules_v2.is_some() {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(state.rules_rng);
+            let idx = rng.gen_range(0..state.players[player].hand.len() as u32) as usize;
+            state.rules_rng = rng.next_u64();
+            discard_chosen(state, player, state.players[player].hand[idx]);
+        } else {
+            let idx = rand::thread_rng().gen_range(0..state.players[player].hand.len());
+            let obj_id = state.players[player].hand.remove(idx);
+            state.players[player].graveyard.push(obj_id);
+            triggers::check_triggers(state, TriggerCondition::YouDiscardACard, None);
+        }
         let _ = triggers::flush_triggers(state);
     }
 }
@@ -929,6 +983,7 @@ fn fast_forward_end_of_turn(state: &mut GameState) {
 ///
 /// Returns the number of internal actions taken (for action-count tracking).
 pub fn fast_forward_goldfish_turn(state: &mut GameState) -> u32 {
+    if state.rules_v2.is_some() { return 0; }
     let goldfish_player = state.active_player;
     let mut actions = 0u32;
     let mut safety = 0u32;

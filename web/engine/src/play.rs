@@ -38,6 +38,8 @@ struct ActionView {
 #[derive(Serialize)]
 struct GameView {
     revision: u32,
+    decision_chooser: Option<usize>,
+    action_chooser: usize,
     turn: u32,
     phase: String,
     active_player: usize,
@@ -213,6 +215,8 @@ impl WebSession {
             match state.winner { Some(0) => "You win", Some(_) => "You lose", None => "Draw" }
         } else if finished { "Session limit reached" } else { "" };
         GameView {
+            action_chooser: app.action_chooser(),
+            decision_chooser: state.rules_v2.as_ref().filter(|e| e.is_pending()).map(|e| e.chooser()),
             revision: self.revision, turn: state.turn_number, phase: format!("{:?}",state.phase),
             active_player: state.active_player, priority_player: state.priority_player,
             life: p.life, opponent_life: state.players[1].life, mana: session::format_mana_pool(&p.mana_pool),
@@ -225,7 +229,7 @@ impl WebSession {
                 let label = session::format_stack_entry(state,entry,state.card_db());
                 if entry.targets.is_empty() { label } else { format!("{} → {}",label,targets_label(state,&entry.targets)) }
             }).collect(),
-            actions: if finished || state.priority_player != 0 { Vec::new() } else {
+            actions: if finished || app.action_chooser() != 0 || state.rules_v2.as_ref().is_some_and(|e| e.is_pending()) { Vec::new() } else {
                 app.cached_actions.iter().enumerate().map(|(id,a)|action_view(state,id,a)).collect()
             },
             log: app.action_log.iter().rev().take(100).cloned().collect(),
@@ -233,18 +237,24 @@ impl WebSession {
         }
     }
     fn apply_checked(&mut self, revision: u32, id: usize) -> Result<(), &'static str> {
+        self.apply_for_actor_checked(revision, 0, id)
+    }
+    fn apply_for_actor_checked(&mut self, revision: u32, actor: usize, id: usize) -> Result<(), &'static str> {
         if revision != self.revision { return Err("Stale action; refresh state"); }
-        if self.ended() || self.app.state.priority_player != 0 { return Err("No player action available"); }
+        if self.ended() || self.app.action_chooser() != actor { return Err("No player action available"); }
+        if self.app.state.rules_v2.as_ref().is_some_and(|e| e.is_pending()) { return Err("Resolution decision pending"); }
         if id >= self.app.cached_actions.len() { return Err("Invalid action"); }
+        let next = self.revision.checked_add(1).ok_or("Session revision exhausted")?;
         self.app.execute_action(id);
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = next;
         Ok(())
     }
     fn undo_checked(&mut self, revision: u32) -> Result<(), &'static str> {
         if revision != self.revision { return Err("Stale undo; refresh state"); }
         if self.app.undo_stack.is_empty() { return Err("Nothing to undo"); }
+        let next = self.revision.checked_add(1).ok_or("Session revision exhausted")?;
         self.app.undo();
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = next;
         Ok(())
     }
 }

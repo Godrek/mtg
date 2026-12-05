@@ -16,6 +16,10 @@ pub(super) fn handle_priority_pass(state: &mut GameState) {
             // choices can still assign priority to the appropriate controller.
             state.priority_player = state.active_player;
             super::resolution::resolve_top_of_stack(state);
+        } else if state.phase == Phase::Cleanup && state.rules_cleanup_priority {
+            // CR 514.3a: after priority during cleanup there is another cleanup step.
+            state.rules_cleanup_priority = false;
+            execute_phase_entry(state);
         } else {
             // Advance to next phase
             advance_phase(state);
@@ -184,6 +188,14 @@ pub(super) fn finalize_cleanup(state: &mut GameState) {
     for &obj_id in &state.battlefield.clone() {
         if let Some(inst) = state.objects.get_mut(&obj_id) {
             inst.cleanup_eot();
+        }
+    }
+    if state.rules_v2.is_some() {
+        state.priority_player = state.active_player;
+        let performed_sba = super::sba::stabilize(state);
+        if performed_sba || !state.pending_triggers.is_empty() || !state.stack.is_empty() {
+            state.rules_cleanup_priority = true;
+            return;
         }
     }
     // Advance to next turn (no priority in cleanup normally)

@@ -389,6 +389,22 @@ pub struct GameState {
     /// These accumulate during rule processing and are placed on the stack
     /// in APNAP order (active player's triggers first) before priority is given.
     pub pending_triggers: Vec<PendingTrigger>,
+    #[serde(default)]
+    pub rules_rng: u64,
+    #[serde(default)]
+    pub rules_events: Vec<crate::events::RulesEvent>,
+    #[serde(default)]
+    pub rules_order_return: Option<PlayerIndex>,
+    #[serde(default)]
+    pub rules_cleanup_priority: bool,
+    #[serde(default)]
+    pub stack_effects: std::collections::BTreeMap<u64, crate::card::Effect>,
+    #[serde(default)]
+    pub resolving_entry: Option<StackEntry>,
+    #[serde(default)]
+    pub resolving_v2: bool,
+    #[serde(default)]
+    pub rules_v2: Option<crate::rules::decision::Execution>,
 
     /// Active continuous effects on the battlefield (Phase 2A.1).
     ///
@@ -465,6 +481,9 @@ pub struct PendingTrigger {
     pub ability_index: usize,
     pub controller: PlayerIndex,
     pub targets: Vec<Target>,
+    /// The ability as it triggered, including when its source later ceases to exist.
+    #[serde(default)]
+    pub effect: Option<crate::card::Effect>,
 }
 
 /// A pending tutor choice — a SearchLibrary effect has resolved and the
@@ -500,6 +519,8 @@ pub struct PendingTutor {
 /// you save a state, apply several actions, then revert.
 #[derive(Clone)]
 pub struct GameStateSnapshot {
+    // V2 effects may register generated token definitions after the checkpoint.
+    rules_card_db: Option<Arc<CardDatabase>>,
     format: GameFormat,
     objects: HashMap<ObjectId, CardInstance>,
     battlefield: Vec<ObjectId>,
@@ -514,6 +535,14 @@ pub struct GameStateSnapshot {
     next_object_id: ObjectId,
     next_stack_id: u64,
     pending_triggers: Vec<PendingTrigger>,
+    rules_rng: u64,
+    rules_events: Vec<crate::events::RulesEvent>,
+    rules_order_return: Option<PlayerIndex>,
+    rules_cleanup_priority: bool,
+    stack_effects: std::collections::BTreeMap<u64, crate::card::Effect>,
+    resolving_entry: Option<StackEntry>,
+    resolving_v2: bool,
+    rules_v2: Option<crate::rules::decision::Execution>,
     continuous_effects: Vec<ContinuousEffect>,
     next_timestamp: u32,
     replacement_effects: Vec<ReplacementEffect>,
@@ -755,6 +784,14 @@ impl GameState {
             next_object_id: 1,
             next_stack_id: 1,
             pending_triggers: Vec::new(),
+            rules_rng: 1,
+            rules_events: Default::default(),
+            rules_order_return: Default::default(),
+            rules_cleanup_priority: false,
+            stack_effects: Default::default(),
+            resolving_entry: Default::default(),
+            resolving_v2: Default::default(),
+            rules_v2: Default::default(),
             continuous_effects: Vec::new(),
             next_timestamp: 1,
             replacement_effects: Vec::new(),
@@ -790,6 +827,14 @@ impl GameState {
             next_object_id: 1,
             next_stack_id: 1,
             pending_triggers: Vec::new(),
+            rules_rng: 1,
+            rules_events: Default::default(),
+            rules_order_return: Default::default(),
+            rules_cleanup_priority: false,
+            stack_effects: Default::default(),
+            resolving_entry: Default::default(),
+            resolving_v2: Default::default(),
+            rules_v2: Default::default(),
             continuous_effects: Vec::new(),
             next_timestamp: 1,
             replacement_effects: Vec::new(),
@@ -889,6 +934,7 @@ impl GameState {
     /// the Arc<CardDatabase> or characteristics cache.
     pub fn snapshot(&self) -> GameStateSnapshot {
         GameStateSnapshot {
+            rules_card_db: self.rules_v2.as_ref().and(self.card_db.clone()),
             format: self.format,
             objects: self.objects.clone(),
             battlefield: self.battlefield.clone(),
@@ -903,6 +949,14 @@ impl GameState {
             next_object_id: self.next_object_id,
             next_stack_id: self.next_stack_id,
             pending_triggers: self.pending_triggers.clone(),
+            rules_rng: self.rules_rng.clone(),
+            rules_events: self.rules_events.clone(),
+            rules_order_return: self.rules_order_return.clone(),
+            rules_cleanup_priority: self.rules_cleanup_priority,
+            stack_effects: self.stack_effects.clone(),
+            resolving_entry: self.resolving_entry.clone(),
+            resolving_v2: self.resolving_v2.clone(),
+            rules_v2: self.rules_v2.clone(),
             continuous_effects: self.continuous_effects.clone(),
             next_timestamp: self.next_timestamp,
             replacement_effects: self.replacement_effects.clone(),
@@ -918,6 +972,7 @@ impl GameState {
     /// Restore game state from a snapshot, keeping the current card_db.
     /// Invalidates all caches.
     pub fn restore(&mut self, snap: GameStateSnapshot) {
+        if let Some(db) = snap.rules_card_db { self.card_db = Some(db); }
         self.format = snap.format;
         self.objects = snap.objects;
         self.battlefield = snap.battlefield;
@@ -932,6 +987,14 @@ impl GameState {
         self.next_object_id = snap.next_object_id;
         self.next_stack_id = snap.next_stack_id;
         self.pending_triggers = snap.pending_triggers;
+        self.rules_rng = snap.rules_rng;
+        self.rules_events = snap.rules_events;
+        self.rules_order_return = snap.rules_order_return;
+        self.rules_cleanup_priority = snap.rules_cleanup_priority;
+        self.stack_effects = snap.stack_effects;
+        self.resolving_entry = snap.resolving_entry;
+        self.resolving_v2 = snap.resolving_v2;
+        self.rules_v2 = snap.rules_v2;
         self.continuous_effects = snap.continuous_effects;
         self.next_timestamp = snap.next_timestamp;
         self.replacement_effects = snap.replacement_effects;
@@ -1358,7 +1421,7 @@ impl GameState {
     /// On a cache miss the battlefield `HashSet` is built once (amortised across
     /// all objects in the same cache epoch) and passed to the layer engine for
     /// O(1) membership tests.
-    fn get_characteristics(&self, obj_id: ObjectId) -> Option<ComputedCharacteristics> {
+    pub(crate) fn get_characteristics(&self, obj_id: ObjectId) -> Option<ComputedCharacteristics> {
         let mut cache = self.characteristics_cache.0.lock().unwrap();
 
         // Fast path: cache hit

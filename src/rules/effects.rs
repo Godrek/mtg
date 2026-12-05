@@ -242,6 +242,7 @@ pub(super) fn resolve_effect(
                     matches!(&entry.source, StackSource::Spell(id) if *id == target_id)
                 }) {
                     let countered = state.stack.remove(idx);
+                    state.stack_effects.remove(&countered.id);
                     if let StackSource::Spell(obj_id) = countered.source {
                         state.move_object(obj_id, ZoneType::Stack, ZoneType::Graveyard);
                     }
@@ -249,6 +250,7 @@ pub(super) fn resolve_effect(
             } else {
                 // Fallback: counter top spell on stack if no target specified
                 if let Some(countered) = state.stack.pop() {
+                    state.stack_effects.remove(&countered.id);
                     if let StackSource::Spell(obj_id) = countered.source {
                         state.move_object(obj_id, ZoneType::Stack, ZoneType::Graveyard);
                     }
@@ -459,8 +461,8 @@ pub(super) fn resolve_effect(
             } else if state.players[controller].tutor_targets.is_empty() {
                 // Legacy behavior: no tutor targets configured, take top card.
                 if !state.players[controller].library.is_empty() {
-                    let card_obj = state.players[controller].library.remove(0);
-                    state.move_object(card_obj, ZoneType::Library, *destination);
+                    let card_obj = state.players[controller].library[0];
+                    super::move_search_result(state, controller, card_obj, *destination);
                 }
             } else {
                 // Set pending tutor — the player will choose via ChooseTutorTarget.
@@ -605,14 +607,12 @@ pub(super) fn resolve_effect(
         }
 
         Effect::ShuffleIntoLibrary { .. } => {
-            use rand::seq::SliceRandom;
             for target in targets {
                 if let Target::Object(id) = target {
                     if state.battlefield.contains(id) {
                         let owner = state.objects.get(id).map(|i| i.owner).unwrap_or(0);
                         state.move_object(*id, ZoneType::Battlefield, ZoneType::Library);
-                        let mut rng = rand::thread_rng();
-                        state.players[owner].library.shuffle(&mut rng);
+                        super::shuffle_library(state, owner);
                     }
                 }
             }
@@ -820,9 +820,8 @@ pub(super) fn resolve_effect(
         // --- Predefined tokens ---
 
         Effect::CreatePredefinedToken { token_type, count } => {
-            let token_def = token_type.to_token_def();
             for _ in 0..*count {
-                super::tokens::create_token(state, &token_def, controller);
+                super::tokens::create_predefined_token(state, token_type, controller);
             }
         }
 

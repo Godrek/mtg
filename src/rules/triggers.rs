@@ -1,5 +1,5 @@
 use crate::card::{ObjectId, TriggerCondition};
-use crate::events::GameEvent;
+use crate::events::{GameEvent, RulesEvent, RulesEventKind};
 use crate::game::{GameState, PendingTrigger, PlayerIndex, StackEntry, StackSource};
 
 /// Check all permanents on the battlefield for triggered abilities matching
@@ -37,6 +37,7 @@ pub(super) fn check_triggers(state: &mut GameState, condition: TriggerCondition,
             for (i, trigger) in def.triggered_abilities.iter().enumerate() {
                 if trigger.trigger == condition {
                     found.push(PendingTrigger {
+                        effect: state.rules_v2.as_ref().map(|_| trigger.effect.clone()),
                         source_id: obj_id,
                         ability_index: i,
                         controller,
@@ -74,6 +75,7 @@ pub(super) fn check_your_creature_dies_triggers(
                     && dying_controllers.contains(&controller)
                 {
                     found.push(PendingTrigger {
+                        effect: state.rules_v2.as_ref().map(|_| trigger.effect.clone()),
                         source_id: obj_id,
                         ability_index: i,
                         controller,
@@ -100,10 +102,26 @@ pub(super) fn check_your_creature_dies_triggers(
 /// `false` if paused waiting for a player's ordering decision.
 #[must_use]
 pub(super) fn flush_triggers(state: &mut GameState) -> bool {
+    if state.rules_v2.is_some() {
+        if !state.resolving_v2 && state.pending_tutor.is_none() {
+            super::sba::check_state_based_actions(state);
+        }
+        return state.pending_triggers.is_empty();
+    }
+    flush_stable_triggers(state)
+}
+
+#[must_use]
+pub(super) fn flush_stable_triggers(state: &mut GameState) -> bool {
+    if state.resolving_v2 || (state.rules_v2.is_some() && state.pending_tutor.is_some()) {
+        return state.pending_triggers.is_empty();
+    }
     if state.pending_triggers.is_empty() {
+        if let Some(recipient) = state.rules_order_return.take() {
+            state.priority_player = recipient;
+        }
         return true;
     }
-
     let active = state.active_player;
     let num_players = state.players.len();
 
@@ -126,6 +144,9 @@ pub(super) fn flush_triggers(state: &mut GameState) -> bool {
 
         if player_count > 1 {
             // Player has multiple triggers — pause for ordering decision
+            if state.rules_v2.is_some() {
+                state.rules_order_return.get_or_insert(state.priority_player);
+            }
             state.priority_player = player;
             return false;
         }
@@ -143,12 +164,26 @@ pub(super) fn flush_triggers(state: &mut GameState) -> bool {
         state.pending_triggers.retain(|t| t.controller != player);
     }
 
+    if let Some(recipient) = state.rules_order_return.take() {
+        state.priority_player = recipient;
+    }
     true
 }
 
 /// Push a single trigger onto the stack as a TriggeredAbility entry.
 pub(super) fn push_trigger_to_stack(state: &mut GameState, trigger: &PendingTrigger) {
     let stack_id = state.new_stack_id();
+    if state.rules_v2.is_some() {
+        let effect = trigger.effect.clone().or_else(|| {
+            let instance = state.objects.get(&trigger.source_id)?;
+            let ability = state.card_db().get(instance.card_def_id)?
+                .triggered_abilities.get(trigger.ability_index)?;
+            Some(ability.effect.clone())
+        });
+        if let Some(effect) = effect {
+            state.stack_effects.insert(stack_id, effect);
+        }
+    }
     state.stack.push(StackEntry {
         id: stack_id,
         source: StackSource::TriggeredAbility {
@@ -215,48 +250,65 @@ pub(super) fn mana_from_swamp_bonus_count(state: &GameState, player: PlayerIndex
     count_static_ability(state, player, &crate::layers::StaticAbility::ManaFromSwampBonus)
 }
 
-/// Fire spell-cast triggers for a spell that was just cast.
-/// `caster` is the player who cast the spell. `is_creature` indicates whether
-/// the spell is a creature spell (relevant for OpponentCastsNoncreatureSpell).
-pub(super) fn fire_spell_cast_triggers(state: &mut GameState, caster: PlayerIndex, is_creature: bool) {
-    let triggers: Vec<PendingTrigger> = {
-        let db = state.card_db();
-        let mut found = Vec::new();
+/// Record the committed event, then collect all matching triggers before placement.
+pub(super) fn dispatch(state: &mut GameState, event: RulesEvent) {
+    state.rules_events.push(event);
+    let is_creature = state.is_creature(event.object);
+    collect_matching(state, |condition, source, controller| match event.kind {
+        RulesEventKind::LandPlayed => {
+            *condition == TriggerCondition::YouPlayALand && controller == event.actor
+        }
+        RulesEventKind::LandEntered => match condition {
+            TriggerCondition::EntersBattlefield => source == event.object,
+            TriggerCondition::ALandYouControlEnters => controller == event.actor,
+            TriggerCondition::ACreatureEnters => is_creature,
+            _ => false,
+        },
+        RulesEventKind::SpellCast => cast_matches(condition, controller, event.actor, is_creature),
+        RulesEventKind::CardDiscarded => {
+            *condition == TriggerCondition::YouDiscardACard && controller == event.actor
+        }
+    });
+}
 
-        for &obj_id in &state.battlefield {
-            let inst = &state.objects[&obj_id];
-            let controller = inst.controller;
-            let def = match db.get(inst.card_def_id) {
-                Some(d) => d,
-                None => continue,
-            };
-
-            for (i, trigger) in def.triggered_abilities.iter().enumerate() {
-                let matches = match trigger.trigger {
-                    TriggerCondition::YouCastSpell => controller == caster,
-                    TriggerCondition::YouCastCreatureSpell => {
-                        controller == caster && is_creature
-                    }
-                    TriggerCondition::OpponentCastsSpell => controller != caster,
-                    TriggerCondition::OpponentCastsNoncreatureSpell => {
-                        controller != caster && !is_creature
-                    }
-                    _ => false,
-                };
-                if matches {
+fn collect_matching(
+    state: &mut GameState,
+    matches: impl Fn(&TriggerCondition, ObjectId, PlayerIndex) -> bool,
+) {
+    let mut found = Vec::new();
+    for &source in &state.battlefield {
+        let inst = &state.objects[&source];
+        if let Some(def) = state.card_db().get(inst.card_def_id) {
+            for (index, trigger) in def.triggered_abilities.iter().enumerate() {
+                if matches(&trigger.trigger, source, inst.controller) {
                     found.push(PendingTrigger {
-                        source_id: obj_id,
-                        ability_index: i,
-                        controller,
+                        effect: state.rules_v2.as_ref().map(|_| trigger.effect.clone()),
+                        source_id: source,
+                        ability_index: index,
+                        controller: inst.controller,
                         targets: vec![],
                     });
                 }
             }
         }
-        found
-    };
+    }
+    state.pending_triggers.extend(found);
+}
 
-    state.pending_triggers.extend(triggers);
+fn cast_matches(condition: &TriggerCondition, controller: PlayerIndex, caster: PlayerIndex, creature: bool) -> bool {
+    match condition {
+        TriggerCondition::YouCastSpell => controller == caster,
+        TriggerCondition::YouCastCreatureSpell => controller == caster && creature,
+        TriggerCondition::OpponentCastsSpell => controller != caster,
+        TriggerCondition::OpponentCastsNoncreatureSpell => controller != caster && !creature,
+        _ => false,
+    }
+}
+
+pub(super) fn finish_cast(state: &mut GameState, caster: PlayerIndex, is_creature: bool) {
+    if state.rules_v2.is_none() {
+        collect_matching(state, |condition, _, controller| cast_matches(condition, controller, caster, is_creature));
+    }
 
     // Prowess: noncreature spells give +1/+1 until EOT to creatures with Prowess
     if !is_creature {
@@ -362,8 +414,12 @@ pub(super) fn check_undying_persist(state: &mut GameState, died: &[ObjectId]) {
             }
         }
 
-        // Fire ETB triggers for the returned creature
-        let _ = fire_triggers(state, crate::card::TriggerCondition::EntersBattlefield, Some(obj_id));
+        // V2 keeps all triggers waiting until the surrounding SBA wave stabilizes.
+        if state.rules_v2.is_some() {
+            check_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
+        } else {
+            let _ = fire_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
+        }
     }
 }
 
@@ -388,6 +444,7 @@ pub(super) fn fire_card_draw_triggers(state: &mut GameState, drawing_player: Pla
                     && controller != drawing_player
                 {
                     found.push(PendingTrigger {
+                        effect: state.rules_v2.as_ref().map(|_| trigger.effect.clone()),
                         source_id: obj_id,
                         ability_index: i,
                         controller,

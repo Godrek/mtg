@@ -1,5 +1,108 @@
+use super::decision::{Answer, Error, Program};
 use crate::card::{CardType, ObjectId, TriggerCondition, ZoneType};
-use crate::game::{GameState, PlayerIndex, StackSource, Target};
+use crate::game::{GameState, PlayerIndex, StackEntry, StackSource, Target};
+
+fn stack_effect(state: &GameState, entry: &StackEntry) -> Option<crate::card::Effect> {
+    if let Some(effect) = state.stack_effects.get(&entry.id) {
+        return Some(effect.clone());
+    }
+    let (object, index) = match entry.source {
+        StackSource::Spell(id) => (id, 0),
+        StackSource::ActivatedAbility {
+            source_id,
+            ability_index,
+        }
+        | StackSource::TriggeredAbility {
+            source_id,
+            ability_index,
+        } => (source_id, ability_index),
+    };
+    let def = state
+        .card_db()
+        .get(state.objects.get(&object)?.card_def_id)?;
+    match entry.source {
+        StackSource::Spell(_)
+            if !def.is_creature()
+                && !def.card_types.iter().any(|t| {
+                    matches!(
+                        t,
+                        CardType::Artifact | CardType::Enchantment | CardType::Planeswalker
+                    )
+                }) =>
+        {
+            def.spell_effect.clone()
+        }
+        StackSource::Spell(_) => None,
+        StackSource::ActivatedAbility { .. } => def
+            .activated_abilities
+            .get(index)
+            .map(|a| a.effect.clone())
+            .or_else(|| def.loyalty_abilities.get(index).map(|a| a.effect.clone())),
+        StackSource::TriggeredAbility { .. } => {
+            def.triggered_abilities.get(index).map(|a| a.effect.clone())
+        }
+    }
+}
+
+fn program_for(state: &GameState, entry: &StackEntry) -> Option<Program> {
+    lower_decision_program(entry.id as u32, &stack_effect(state, entry)?).ok()
+}
+
+pub fn valid_decision_boundary(state: &GameState) -> bool {
+    let Some(exec) = &state.rules_v2 else {
+        return !state.resolving_v2 && state.resolving_entry.is_none();
+    };
+    if exec.revision() == u32::MAX { return false; }
+    if !exec.is_pending() {
+        return !state.resolving_v2 && state.resolving_entry.is_none();
+    }
+    let Some(entry) = &state.resolving_entry else {
+        return false;
+    };
+    state.resolving_v2
+        && entry.controller < state.players.len()
+        && entry.controller == exec.chooser()
+        && exec.view(state, entry.controller).is_some_and(|request| !request.options.is_empty())
+        && program_for(state, entry).is_some_and(|p| exec.matches_program(&p))
+}
+
+pub fn respond_decision(
+    state: &mut GameState,
+    revision: u32,
+    actor: PlayerIndex,
+    answer: Answer,
+) -> Result<(), Error> {
+    let Some(mut exec) = state.rules_v2.replace(Default::default()) else {
+        state.rules_v2 = None;
+        return Err(Error::NoDecision);
+    };
+    let result = exec.respond(state, revision, actor, answer);
+    let pending = exec.is_pending();
+    state.rules_v2 = Some(exec);
+    result?;
+    if !pending {
+        finish_program(state);
+    }
+    Ok(())
+}
+
+fn finish_program(state: &mut GameState) {
+    let entry = state.resolving_entry.take().expect("running stack program");
+    state.stack_effects.remove(&entry.id);
+    if let StackSource::Spell(id) = entry.source {
+        finish_spell(state, id);
+    }
+    finish_resolution(state);
+}
+
+fn finish_resolution(state: &mut GameState) {
+    state.resolving_v2 = false;
+    state.priority_player = state.active_player;
+    if state.pending_tutor.is_none() {
+        super::sba::check_state_based_actions(state);
+    }
+    state.reconcile_land_plays(state.active_player);
+}
 
 /// Resolve the top entry on the stack.
 pub(super) fn resolve_top_of_stack(state: &mut GameState) {
@@ -8,24 +111,58 @@ pub(super) fn resolve_top_of_stack(state: &mut GameState) {
         None => return,
     };
 
-    match entry.source {
-        StackSource::Spell(obj_id) => {
-            resolve_spell(state, obj_id, &entry.targets, entry.controller);
-        }
-        StackSource::ActivatedAbility {
-            source_id,
-            ability_index,
-        } => {
-            resolve_activated_ability(state, source_id, ability_index, &entry.targets);
-        }
-        StackSource::TriggeredAbility {
-            source_id,
-            ability_index,
-        } => {
-            resolve_triggered_ability(state, source_id, ability_index, &entry.targets);
+    if state.rules_v2.is_some() {
+        state.resolving_v2 = true;
+        if let Some(program) = program_for(state, &entry) {
+            let mut exec = state.rules_v2.replace(Default::default()).unwrap();
+            let controller = entry.controller;
+            state.resolving_entry = Some(entry);
+            exec.start(state, exec.revision(), controller, program)
+                .expect("validated stack program");
+            let pending = exec.is_pending();
+            state.rules_v2 = Some(exec);
+            if !pending {
+                finish_program(state);
+            }
+            return;
         }
     }
-
+    if let Some(effect) = state.stack_effects.remove(&entry.id) {
+        let source = match entry.source {
+            StackSource::ActivatedAbility { source_id, .. }
+            | StackSource::TriggeredAbility { source_id, .. } => source_id,
+            StackSource::Spell(id) => id,
+        };
+        super::effects::resolve_effect(
+            state,
+            &effect,
+            entry.controller,
+            &entry.targets,
+            Some(source),
+        );
+    } else {
+        match entry.source {
+            StackSource::Spell(obj_id) => {
+                resolve_spell(state, obj_id, &entry.targets, entry.controller);
+            }
+            StackSource::ActivatedAbility {
+                source_id,
+                ability_index,
+            } => {
+                resolve_activated_ability(state, source_id, ability_index, &entry.targets);
+            }
+            StackSource::TriggeredAbility {
+                source_id,
+                ability_index,
+            } => {
+                resolve_triggered_ability(state, source_id, ability_index, &entry.targets);
+            }
+        }
+    }
+    if state.rules_v2.is_some() {
+        finish_resolution(state);
+        return;
+    }
     // Check state-based actions after resolution
     super::sba::check_state_based_actions(state);
     state.reconcile_land_plays(state.active_player);
@@ -45,7 +182,8 @@ fn resolve_spell(
         db.get(inst.card_def_id).unwrap().clone()
     };
 
-    if def.is_creature() || def.card_types.contains(&CardType::Artifact)
+    if def.is_creature()
+        || def.card_types.contains(&CardType::Artifact)
         || def.card_types.contains(&CardType::Enchantment)
         || def.card_types.contains(&CardType::Planeswalker)
     {
@@ -85,7 +223,11 @@ fn resolve_spell(
         state.refresh_continuous_effects();
 
         // Queue ETB triggered abilities
-        let _ = super::triggers::fire_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
+        let _ = super::triggers::fire_triggers(
+            state,
+            TriggerCondition::EntersBattlefield,
+            Some(obj_id),
+        );
         // Fire "whenever a creature enters" watcher triggers on other permanents
         if def.is_creature() {
             super::triggers::check_triggers(state, TriggerCondition::ACreatureEnters, None);
@@ -95,16 +237,20 @@ fn resolve_spell(
         if let Some(ref effect) = def.spell_effect {
             super::effects::resolve_effect(state, effect, controller, targets, Some(obj_id));
         }
-        // Commander redirect: non-permanent commander spells go to command zone
-        if state.is_commander(obj_id) {
-            state.move_object(obj_id, ZoneType::Stack, ZoneType::Command);
-        } else if def.flashback_cost.is_some() || def.escape_exile_count.is_some() {
-            // Flashback/Escape: exile after resolution instead of graveyard
-            state.move_object(obj_id, ZoneType::Stack, ZoneType::Exile);
-        } else {
-            state.move_object(obj_id, ZoneType::Stack, ZoneType::Graveyard);
-        }
+        finish_spell(state, obj_id);
     }
+}
+
+fn finish_spell(state: &mut GameState, id: ObjectId) {
+    let def = state.card_db().get(state.objects[&id].card_def_id).unwrap();
+    let destination = if state.is_commander(id) {
+        ZoneType::Command
+    } else if def.flashback_cost.is_some() || def.escape_exile_count.is_some() {
+        ZoneType::Exile
+    } else {
+        ZoneType::Graveyard
+    };
+    state.move_object(id, ZoneType::Stack, destination);
 }
 
 /// Resolve an activated ability.
@@ -119,9 +265,15 @@ fn resolve_activated_ability(
         let inst = &state.objects[&source_id];
         let def = db.get(inst.card_def_id).unwrap();
         // Check activated abilities first, then loyalty abilities
-        let effect = def.activated_abilities.get(ability_index)
+        let effect = def
+            .activated_abilities
+            .get(ability_index)
             .map(|a| a.effect.clone())
-            .or_else(|| def.loyalty_abilities.get(ability_index).map(|a| a.effect.clone()));
+            .or_else(|| {
+                def.loyalty_abilities
+                    .get(ability_index)
+                    .map(|a| a.effect.clone())
+            });
         (effect, inst.controller)
     };
 
@@ -141,7 +293,10 @@ fn resolve_triggered_ability(
         let db = state.card_db();
         state.objects.get(&source_id).and_then(|inst| {
             let def = db.get(inst.card_def_id)?;
-            let effect = def.triggered_abilities.get(ability_index).map(|a| a.effect.clone())?;
+            let effect = def
+                .triggered_abilities
+                .get(ability_index)
+                .map(|a| a.effect.clone())?;
             Some((effect, inst.controller))
         })
     };
@@ -169,6 +324,12 @@ pub fn lower_decision_program(
         }
         *left -= 1;
         Ok(match effect {
+            Effect::Multiple(effects) => Instruction::Sequence(
+                effects
+                    .iter()
+                    .map(|e| lower(e, depth + 1, left))
+                    .collect::<Result<_, _>>()?,
+            ),
             Effect::Modal {
                 choices,
                 choose_count: 1,

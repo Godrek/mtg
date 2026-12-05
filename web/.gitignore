@@ -1,7 +1,5 @@
 /dist/
 /node_modules/
 /engine/target/
-# Temporary M0 standalone crate lockfile; commit a reviewed lockfile before M1.
-/engine/Cargo.lock
 
 /.art-cache/

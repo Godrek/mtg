@@ -1,7 +1,55 @@
 use std::sync::Arc;
 
-use crate::card::{CardDef, CardType, TokenDef, TriggerCondition, ZoneType};
+use crate::card::effects::PredefinedToken;
+use crate::card::{
+    ActivatedAbility, CardDef, CardId, CardType, Effect, ManaAbility, ObjectId, SacrificeCost,
+    Subtype, TokenDef, TriggerCondition, ZoneType,
+};
 use crate::game::{GameState, PlayerIndex};
+use crate::mana::{Color, ManaCost};
+
+const FOOD_TOKEN: CardId = u64::MAX - 1;
+const TREASURE_TOKEN: CardId = u64::MAX;
+
+pub fn predefined_artifact_definition(id: CardId) -> Option<CardDef> {
+    match id {
+        FOOD_TOKEN => Some(food_definition()),
+        TREASURE_TOKEN => Some(treasure_definition()),
+        _ => None,
+    }
+}
+
+fn food_definition() -> CardDef {
+    let description = "{2}, {T}, Sacrifice this token: You gain 3 life.";
+    CardDef {
+        id: FOOD_TOKEN,
+        name: "Food".into(),
+        card_types: vec![CardType::Artifact],
+        subtypes: vec![Subtype("Food".into())],
+        activated_abilities: vec![ActivatedAbility {
+            cost: ManaCost::new(2, 0, 0, 0, 0, 0),
+            requires_tap: true,
+            sacrifice_cost: Some(SacrificeCost::SelfSacrifice),
+            life_cost: 0,
+            effect: Effect::GainLife { amount: 3 },
+            description: description.into(),
+        }],
+        oracle_text: description.into(),
+        ..Default::default()
+    }
+}
+
+fn treasure_definition() -> CardDef {
+    CardDef {
+        id: TREASURE_TOKEN,
+        name: "Treasure".into(),
+        card_types: vec![CardType::Artifact],
+        subtypes: vec![Subtype("Treasure".into())],
+        mana_abilities: Color::ALL.into_iter().map(ManaAbility::TapSacrificeForColor).collect(),
+        oracle_text: "{T}, Sacrifice this token: Add one mana of any color.".into(),
+        ..Default::default()
+    }
+}
 
 /// Compute a stable CardId for a token type based on its properties.
 /// Uses the high bit to avoid collisions with regular card IDs.
@@ -88,34 +136,48 @@ pub(super) fn build_dynamic_context(state: &GameState, controller: PlayerIndex) 
 /// Fires ETB triggers for the token.
 pub(super) fn create_token(state: &mut GameState, token_def: &TokenDef, controller: PlayerIndex) {
     let card_id = token_card_id(token_def);
+    register_definition(state, card_id, || token_to_card_def(token_def, card_id));
+    let obj_id = place_token(state, card_id, controller);
+    finish_token_entry(state, obj_id);
+}
 
-    // Register token CardDef in the database if not already present
-    let needs_registration = state.card_db().get(card_id).is_none();
-    if needs_registration {
-        let def = token_to_card_def(token_def, card_id);
-        if let Some(ref mut arc) = state.card_db {
-            let db = Arc::make_mut(arc);
-            if db.get(card_id).is_none() {
-                db.insert(def);
-            }
-        }
+pub(super) fn create_predefined_token(
+    state: &mut GameState,
+    token_type: &PredefinedToken,
+    controller: PlayerIndex,
+) {
+    let (card_id, definition): (CardId, fn() -> CardDef) = match token_type {
+        PredefinedToken::Food => (FOOD_TOKEN, food_definition),
+        PredefinedToken::Treasure => (TREASURE_TOKEN, treasure_definition),
+        _ => return create_token(state, &token_type.to_token_def(), controller),
+    };
+    register_definition(state, card_id, definition);
+    let obj_id = place_token(state, card_id, controller);
+    finish_token_entry(state, obj_id);
+}
+
+fn register_definition(state: &mut GameState, card_id: CardId, definition: impl FnOnce() -> CardDef) {
+    if state.card_db().get(card_id).is_none() {
+        let db = Arc::make_mut(state.card_db.as_mut().expect("card database required"));
+        db.insert(definition());
     }
+}
 
-    // Create the token instance on the battlefield
+fn place_token(state: &mut GameState, card_id: CardId, controller: PlayerIndex) -> ObjectId {
     let obj_id = state.create_card_in_zone(card_id, controller, ZoneType::Battlefield);
-    if let Some(inst) = state.objects.get_mut(&obj_id) {
-        inst.controller = controller;
-        inst.is_token = true;
-        inst.summoning_sick = true;
-    }
+    let inst = state.objects.get_mut(&obj_id).expect("created token");
+    inst.is_token = true;
+    inst.summoning_sick = true;
+    obj_id
+}
 
-    // Refresh continuous effects for any static abilities on the token
+fn finish_token_entry(state: &mut GameState, obj_id: ObjectId) {
     state.refresh_continuous_effects();
 
-    // Fire ETB triggers (self-ETB for the token, and watcher ETBs for other permanents)
-    let _ = super::triggers::fire_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
-    // Fire "whenever a creature enters" watcher triggers on other permanents
-    super::triggers::check_triggers(state, TriggerCondition::ACreatureEnters, None);
+    super::triggers::check_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
+    if state.is_creature(obj_id) {
+        super::triggers::check_triggers(state, TriggerCondition::ACreatureEnters, None);
+    }
     let _ = super::triggers::flush_triggers(state);
 }
 
@@ -130,22 +192,6 @@ pub(crate) fn create_token_from_combo(
     controller: PlayerIndex,
 ) {
     let card_id = token_card_id(token_def);
-
-    let needs_registration = state.card_db().get(card_id).is_none();
-    if needs_registration {
-        let def = token_to_card_def(token_def, card_id);
-        if let Some(ref mut arc) = state.card_db {
-            let db = Arc::make_mut(arc);
-            if db.get(card_id).is_none() {
-                db.insert(def);
-            }
-        }
-    }
-
-    let obj_id = state.create_card_in_zone(card_id, controller, ZoneType::Battlefield);
-    if let Some(inst) = state.objects.get_mut(&obj_id) {
-        inst.controller = controller;
-        inst.is_token = true;
-        inst.summoning_sick = true;
-    }
+    register_definition(state, card_id, || token_to_card_def(token_def, card_id));
+    place_token(state, card_id, controller);
 }

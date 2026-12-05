@@ -705,6 +705,8 @@ fn legal_combo_actions(state: &ExploreState, pieces: &[&CardDef]) -> Vec<ComboAc
         if !state.tapped[piece_idx] {
             for (ability_idx, ma) in piece.mana_abilities.iter().enumerate() {
                 match ma {
+                    // The combo explorer cannot remove a piece from its fixed inventory.
+                    ManaAbility::TapSacrificeForColor(_) => {}
                     ManaAbility::TapForAny => {
                         // Generate one action per needed color, plus colorless.
                         actions.push(ComboAction::ActivateManaAbility {
@@ -865,6 +867,7 @@ fn apply_combo_action(
             let ma = &piece.mana_abilities[*ability_index];
 
             match ma {
+                ManaAbility::TapSacrificeForColor(_) => return,
                 ManaAbility::TapForColor(color) => {
                     state.mana_pool.add_color(*color, 1);
                 }
@@ -1206,6 +1209,9 @@ fn describe_action(action: &ComboAction, pieces: &[&CardDef]) -> String {
             let ma = &piece.mana_abilities[*ability_index];
             let mana_desc = match ma {
                 ManaAbility::TapForColor(c) => format!("{{{}}}", color_symbol(*c)),
+                ManaAbility::TapSacrificeForColor(c) => {
+                    return format!("Tap and sacrifice {} for {{{}}}", piece.name, color_symbol(*c));
+                }
                 ManaAbility::TapForColorless => "{C}".to_string(),
                 ManaAbility::TapForAny | ManaAbility::TapForChoice(_) => {
                     match color_choice {

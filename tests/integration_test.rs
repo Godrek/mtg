@@ -297,12 +297,14 @@ fn test_order_triggers_surfaced_for_multiple_simultaneous_triggers() {
 
     // Manually queue two simultaneous ETB triggers for player 0
     state.pending_triggers.push(mtg_gto::game::PendingTrigger {
+        effect: None,
         source_id: vis1,
         ability_index: 0,
         controller: 0,
         targets: vec![],
     });
     state.pending_triggers.push(mtg_gto::game::PendingTrigger {
+        effect: None,
         source_id: vis2,
         ability_index: 0,
         controller: 0,
@@ -373,6 +375,7 @@ fn test_single_trigger_auto_flushes_without_ordering() {
 
     // Queue a single trigger
     state.pending_triggers.push(mtg_gto::game::PendingTrigger {
+        effect: None,
         source_id: vis,
         ability_index: 0,
         controller: 0,
@@ -427,6 +430,42 @@ fn test_cleanup_requires_discard_action() {
     assert_eq!(state.players[0].graveyard.len(), 1);
     assert_eq!(state.turn_number, 2);
     assert_eq!(state.phase, mtg_gto::game::Phase::Upkeep);
+}
+
+#[test]
+fn r2_cleanup_repeats_after_discard_triggers_resolve() {
+    use mtg_gto::card::Effect;
+    let mut db = sample::build_sample_db();
+    let mut watcher = db.get(sample::ids::MONUMENT_TO_ENDURANCE).unwrap().clone();
+    watcher.triggered_abilities[0].effect = Effect::DrawCards { count: 1 };
+    db.insert(watcher);
+    let mut game = GameState::new(2);
+    game.card_db = Some(Arc::new(db));
+    game.rules_v2 = Some(Default::default());
+    game.phase = Phase::Cleanup;
+    let source = game.create_card_in_zone(sample::ids::MONUMENT_TO_ENDURANCE, 0, ZoneType::Battlefield);
+    let mut hand = Vec::new();
+    for _ in 0..9 {
+        hand.push(game.create_card_in_zone(sample::ids::MOUNTAIN, 0, ZoneType::Hand));
+    }
+    for _ in 0..2 {
+        game.create_card_in_zone(sample::ids::FOREST, 0, ZoneType::Library);
+    }
+    rules::apply_action(&mut game, &Action::Discard { object_id: hand[0] });
+    assert!(legal_actions(&game).iter().all(|a| matches!(a, Action::Discard { .. })));
+    rules::apply_action(&mut game, &Action::Discard { object_id: hand[1] });
+    rules::apply_action(&mut game, &Action::OrderTriggers { ordering: vec![(source, 0), (source, 0)] });
+    assert_eq!(game.stack.len(), 2);
+    for _ in 0..2 {
+        rules::apply_action(&mut game, &Action::PassPriority);
+        rules::apply_action(&mut game, &Action::PassPriority);
+        assert!(legal_actions(&game).contains(&Action::PassPriority));
+    }
+    assert_eq!(game.players[0].hand.len(), 9);
+    rules::apply_action(&mut game, &Action::PassPriority);
+    rules::apply_action(&mut game, &Action::PassPriority);
+    assert_eq!(game.phase, Phase::Cleanup);
+    assert!(legal_actions(&game).iter().all(|a| matches!(a, Action::Discard { .. })));
 }
 
 #[test]
@@ -528,24 +567,28 @@ fn test_apnap_both_players_multiple_triggers() {
 
     // Queue 2 triggers for AP (player 0) and 2 for NAP (player 1)
     state.pending_triggers.push(mtg_gto::game::PendingTrigger {
+        effect: None,
         source_id: vis_p0_a,
         ability_index: 0,
         controller: 0,
         targets: vec![],
     });
     state.pending_triggers.push(mtg_gto::game::PendingTrigger {
+        effect: None,
         source_id: vis_p0_b,
         ability_index: 0,
         controller: 0,
         targets: vec![],
     });
     state.pending_triggers.push(mtg_gto::game::PendingTrigger {
+        effect: None,
         source_id: vis_p1_a,
         ability_index: 0,
         controller: 1,
         targets: vec![],
     });
     state.pending_triggers.push(mtg_gto::game::PendingTrigger {
+        effect: None,
         source_id: vis_p1_b,
         ability_index: 0,
         controller: 1,
@@ -645,6 +688,7 @@ fn test_more_than_six_triggers_fifo_fallback() {
     // Queue 7 triggers for player 0
     for &vis_id in &vis_ids {
         state.pending_triggers.push(mtg_gto::game::PendingTrigger {
+            effect: None,
             source_id: vis_id,
             ability_index: 0,
             controller: 0,
@@ -1294,12 +1338,14 @@ fn test_canonical_roundtrip_trigger_ordering() {
     state.turn_number = 2;
 
     state.pending_triggers.push(mtg_gto::game::PendingTrigger {
+        effect: None,
         source_id: vis1,
         ability_index: 0,
         controller: 0,
         targets: vec![],
     });
     state.pending_triggers.push(mtg_gto::game::PendingTrigger {
+        effect: None,
         source_id: vis2,
         ability_index: 0,
         controller: 0,
@@ -5458,4 +5504,461 @@ fn r1_resolution_suspends_across_nested_choices() {
         .unwrap();
     assert_eq!(game.players[1].hand, vec![library]);
     assert!(restored.view(&game, 1).is_none());
+}
+
+mod rules_v2_gameplay {
+    use super::*;
+    use mtg_gto::card::{sample::ids, CardType, ObjectId};
+    use mtg_gto::events::RulesEventKind;
+    use mtg_gto::game::StackSource;
+    use mtg_gto::mana::Color;
+    use mtg_gto::rules::decision::{Answer, Error, Request};
+
+    fn game(players: usize) -> GameState {
+        let mut state = GameState::new_commander(players);
+        state.card_db = Some(Arc::new(sample::build_sample_db()));
+        state.rules_v2 = Some(Default::default());
+        state.phase = Phase::PreCombatMain;
+        state
+    }
+
+    fn apply(state: &mut GameState, action: Action) {
+        assert!(legal_actions(state).contains(&action), "{action:?}");
+        rules::apply_action(state, &action);
+    }
+
+    fn resolve_one(state: &mut GameState) {
+        assert!(!state.stack.is_empty());
+        for _ in 0..state.players.len() {
+            apply(state, Action::PassPriority);
+        }
+    }
+
+    fn decision(state: &GameState, viewer: usize) -> Option<Request> {
+        state.rules_v2.as_ref().unwrap().view(state, viewer)
+    }
+
+    fn submit(state: &mut GameState, chooser: usize, answer: Answer) {
+        let request = decision(state, chooser).expect("expected a pending choice");
+        assert!(request.options.contains(&answer), "{answer:?}");
+        rules::respond_decision(state, request.revision, chooser, answer).unwrap();
+    }
+
+    fn mode(request: &Request, label: &str) -> Answer {
+        let index = request
+            .labels
+            .iter()
+            .position(|option| option == label)
+            .unwrap();
+        request.options[index].clone()
+    }
+
+    fn triggered_sources(state: &GameState) -> Vec<ObjectId> {
+        state
+            .stack
+            .iter()
+            .filter_map(|entry| match entry.source {
+                StackSource::TriggeredAbility { source_id, .. } => Some(source_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_token(state: &GameState, expected_name: &str) -> ObjectId {
+        let tokens: Vec<_> = state
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|id| state.objects[id].is_token)
+            .collect();
+        assert_eq!(tokens.len(), 1);
+        let token = tokens[0];
+        let object = &state.objects[&token];
+        let definition = state.card_db().get(object.card_def_id).unwrap();
+        assert_eq!(definition.name, expected_name);
+        assert_eq!(definition.card_types, [CardType::Artifact]);
+        assert_eq!(object.controller, 0);
+        token
+    }
+
+    #[test]
+    fn composed_spell_waits_for_each_answer_before_leaving_the_stack_zone() {
+        use mtg_gto::card::{CardDef, Effect, TargetSpec};
+        use mtg_gto::mana::ManaCost;
+        let mut state = game(2);
+        let id = 99201;
+        Arc::make_mut(state.card_db.as_mut().unwrap()).insert(CardDef {
+            id,
+            name: "Sequence test spell".into(),
+            card_types: vec![CardType::Sorcery],
+            mana_cost: Some(ManaCost::zero()),
+            spell_effect: Some(Effect::Multiple(vec![
+                Effect::DrawCards { count: 1 },
+                Effect::DiscardCards { count: 1, target: TargetSpec::Controller },
+                Effect::AddManaOfAnyColor { amount: 1 },
+            ])),
+            ..Default::default()
+        });
+        let spell = state.create_card_in_zone(id, 0, ZoneType::Hand);
+        let drawn = state.create_card_in_zone(ids::FOREST, 0, ZoneType::Library);
+        apply(&mut state, Action::CastSpell { object_id: spell, targets: vec![] });
+        resolve_one(&mut state);
+        assert!(rules::valid_decision_boundary(&state));
+        let discard = decision(&state, 0).unwrap().options.remove(0);
+        assert_eq!(state.players[0].hand, [drawn]);
+        submit(&mut state, 0, discard);
+        assert!(rules::valid_decision_boundary(&state));
+        assert_eq!(state.players[0].graveyard, [drawn]);
+        assert!(legal_actions(&state).is_empty());
+        submit(&mut state, 0, Answer::Mana(Color::Red));
+        assert_eq!(state.players[0].graveyard, [drawn, spell]);
+        assert_eq!(state.players[0].mana_pool.red, 1);
+        assert!(state.resolving_entry.is_none());
+    }
+
+    #[test]
+    fn large_landfall_group_allows_each_controller_order() {
+        let mut state = game(2);
+        let cobras: Vec<_> = (0..7).map(|_| {
+            state.create_card_in_zone(ids::LOTUS_COBRA, 0, ZoneType::Battlefield)
+        }).collect();
+        let land = state.create_card_in_zone(ids::FOREST, 0, ZoneType::Hand);
+        apply(&mut state, Action::PlayLand { object_id: land });
+        for &id in &cobras {
+            assert!(legal_actions(&state).contains(&Action::OrderTriggers { ordering: vec![(id, 0)] }));
+        }
+        apply(&mut state, Action::OrderTriggers { ordering: vec![(cobras[6], 0)] });
+        let rest: Vec<_> = cobras[..6].iter().rev().map(|&id| (id, 0)).collect();
+        apply(&mut state, Action::OrderTriggers { ordering: rest });
+        assert_eq!(triggered_sources(&state), cobras.into_iter().rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn exploration_adds_live_permission_and_land_entry_preserves_tapped_status() {
+        let mut state = game(2);
+        let forest = state.create_card_in_zone(ids::FOREST, 0, ZoneType::Hand);
+        let path = state.create_card_in_zone(ids::PATH_OF_ANCESTRY, 0, ZoneType::Hand);
+        let remaining = state.create_card_in_zone(ids::ISLAND, 0, ZoneType::Hand);
+        let exploration = state.create_card_in_zone(ids::EXPLORATION, 0, ZoneType::Hand);
+
+        apply(&mut state, Action::PlayLand { object_id: forest });
+        assert_eq!(state.land_plays_available(0), 0);
+        apply(
+            &mut state,
+            Action::CastSpell {
+                object_id: exploration,
+                targets: vec![],
+            },
+        );
+        assert_eq!(state.land_plays_available(0), 0);
+        resolve_one(&mut state);
+        assert_eq!(state.land_plays_available(0), 1);
+
+        apply(&mut state, Action::PlayLand { object_id: path });
+        assert!(state.battlefield.contains(&path) && state.objects[&path].tapped);
+        state.move_object(exploration, ZoneType::Battlefield, ZoneType::Graveyard);
+        assert_eq!(state.land_play_balance(0), -1);
+        state.move_object(exploration, ZoneType::Graveyard, ZoneType::Battlefield);
+        assert_eq!(state.land_plays_available(0), 0);
+        assert!(!legal_actions(&state).contains(&Action::PlayLand { object_id: remaining }));
+    }
+
+    #[test]
+    fn flubs_choices_use_the_hand_at_resolution_even_if_the_source_left() {
+        let mut state = game(2);
+        let flubs = state.create_card_in_zone(ids::FLUBS_THE_FOOL, 0, ZoneType::Battlefield);
+        let exploration = state.create_card_in_zone(ids::EXPLORATION, 0, ZoneType::Hand);
+        let unsummon = state.create_card_in_zone(ids::UNSUMMON, 1, ZoneType::Hand);
+        state.players[0].mana_pool.add_color(Color::Green, 1);
+        state.players[1].mana_pool.add_color(Color::Blue, 1);
+
+        apply(
+            &mut state,
+            Action::CastSpell {
+                object_id: exploration,
+                targets: vec![],
+            },
+        );
+        assert!(state.players[0].hand.is_empty());
+        assert_eq!(triggered_sources(&state), [flubs]);
+        apply(&mut state, Action::PassPriority);
+        apply(
+            &mut state,
+            Action::CastSpell {
+                object_id: unsummon,
+                targets: vec![Target::Object(flubs)],
+            },
+        );
+        assert_eq!(triggered_sources(&state), [flubs]);
+        resolve_one(&mut state);
+        assert_eq!(state.players[0].hand, [flubs]);
+        assert_eq!(triggered_sources(&state), [flubs]);
+
+        resolve_one(&mut state);
+        let request = decision(&state, 0).expect("Flubs should ask for a discard");
+        assert!(matches!(&request.options[..], [Answer::Discard(card)] if card.object == flubs));
+        assert!(decision(&state, 1).is_none());
+        assert_eq!(state.players[0].hand, [flubs]);
+        assert!(!state.battlefield.contains(&exploration));
+
+        submit(&mut state, 0, request.options[0].clone());
+        assert!(state.players[0].graveyard.contains(&flubs));
+        assert_eq!(state.stack.len(), 1);
+        resolve_one(&mut state);
+        assert!(state.battlefield.contains(&exploration));
+        assert!(state.stack.is_empty());
+        assert!(decision(&state, 0).is_none());
+    }
+
+    #[test]
+    fn flubs_discards_the_selected_card() {
+        let mut state = game(2);
+        state.create_card_in_zone(ids::FLUBS_THE_FOOL, 0, ZoneType::Battlefield);
+        let land = state.create_card_in_zone(ids::FOREST, 0, ZoneType::Hand);
+        let keep = state.create_card_in_zone(ids::ISLAND, 0, ZoneType::Hand);
+        let discard = state.create_card_in_zone(ids::MOUNTAIN, 0, ZoneType::Hand);
+        apply(&mut state, Action::PlayLand { object_id: land });
+        resolve_one(&mut state);
+
+        let request = decision(&state, 0).unwrap();
+        assert_eq!(request.options.len(), 2);
+        assert_eq!(state.players[0].hand, [keep, discard]);
+        let choice = request
+            .options
+            .into_iter()
+            .find(|answer| matches!(answer, Answer::Discard(card) if card.object == discard))
+            .unwrap();
+        submit(&mut state, 0, choice);
+        assert_eq!(state.players[0].hand, [keep]);
+        assert_eq!(state.players[0].graveyard, [discard]);
+        assert_eq!(
+            state.rules_events.last().unwrap().kind,
+            RulesEventKind::CardDiscarded
+        );
+    }
+
+    #[test]
+    fn fetch_entry_triggers_only_the_fetch_controllers_landfall() {
+        let mut state = game(2);
+        state.active_player = 1;
+        state.priority_player = 1;
+        let fetch = state.create_card_in_zone(ids::MISTY_RAINFOREST, 0, ZoneType::Battlefield);
+        let forest = state.create_card_in_zone(ids::FOREST, 0, ZoneType::Library);
+        state.create_card_in_zone(ids::FLUBS_THE_FOOL, 0, ZoneType::Battlefield);
+        state.create_card_in_zone(ids::FLUBS_THE_FOOL, 1, ZoneType::Battlefield);
+        let provisioner =
+            state.create_card_in_zone(ids::TIRELESS_PROVISIONER, 0, ZoneType::Battlefield);
+        state.create_card_in_zone(ids::LOTUS_COBRA, 1, ZoneType::Battlefield);
+        let land_plays = state.land_plays_available(0);
+        let life = state.players[0].life;
+
+        apply(&mut state, Action::PassPriority);
+        apply(
+            &mut state,
+            Action::ActivateAbility {
+                object_id: fetch,
+                ability_index: 0,
+                targets: vec![],
+            },
+        );
+        assert_eq!(state.players[0].life, life - 1);
+        assert!(state.players[0].graveyard.contains(&fetch));
+        assert!(!state.battlefield.contains(&forest));
+        assert_eq!(state.stack.len(), 1);
+
+        resolve_one(&mut state);
+        apply(
+            &mut state,
+            Action::ChooseTutorTarget {
+                card_id: ids::FOREST,
+            },
+        );
+        assert!(state.battlefield.contains(&forest));
+        assert_eq!(state.land_plays_available(0), land_plays);
+        let [event] = &state.rules_events[..] else {
+            panic!("fetch should commit one rules event: {:?}", state.rules_events);
+        };
+        assert_eq!(event.kind, RulesEventKind::LandEntered);
+        assert_eq!(event.actor, 0);
+        assert_eq!(event.object, forest);
+        assert_eq!(event.from, ZoneType::Library);
+        assert_eq!(triggered_sources(&state), [provisioner]);
+        resolve_one(&mut state);
+        let request = decision(&state, 0).unwrap();
+        assert_eq!(request.options.len(), 2);
+        assert!(decision(&state, 1).is_none());
+        submit(&mut state, 0, mode(&request, "Food"));
+        let food = assert_token(&state, "Food");
+        assert!(state.stack.is_empty());
+        assert_eq!(state.priority_player, 1);
+
+        apply(&mut state, Action::PassPriority);
+        let activate_food = Action::ActivateAbility {
+            object_id: food,
+            ability_index: 0,
+            targets: vec![],
+        };
+        assert!(!legal_actions(&state).contains(&activate_food));
+        state.players[0].mana_pool.add_color(Color::Green, 1);
+        apply(&mut state, activate_food);
+        assert!(!state.battlefield.contains(&food));
+        assert_eq!(state.players[0].mana_pool.total(), 0);
+        assert_eq!(state.players[0].life, life - 1);
+        resolve_one(&mut state);
+        assert_eq!(state.players[0].life, life + 2);
+    }
+
+    #[test]
+    fn land_play_orders_flubs_and_landfall_with_resumable_choices() {
+        let mut state = game(2);
+        let flubs = state.create_card_in_zone(ids::FLUBS_THE_FOOL, 0, ZoneType::Battlefield);
+        let cobra = state.create_card_in_zone(ids::LOTUS_COBRA, 0, ZoneType::Battlefield);
+        let provisioner =
+            state.create_card_in_zone(ids::TIRELESS_PROVISIONER, 0, ZoneType::Battlefield);
+        state.create_card_in_zone(ids::FLUBS_THE_FOOL, 1, ZoneType::Battlefield);
+        state.create_card_in_zone(ids::LOTUS_COBRA, 1, ZoneType::Battlefield);
+        state.create_card_in_zone(ids::TIRELESS_PROVISIONER, 1, ZoneType::Battlefield);
+        let draw = state.create_card_in_zone(ids::MOUNTAIN, 0, ZoneType::Library);
+        let land = state.create_card_in_zone(ids::FOREST, 0, ZoneType::Hand);
+
+        apply(&mut state, Action::PlayLand { object_id: land });
+        let [first, second] = &state.rules_events[..] else {
+            panic!("land play should commit two rules events: {:?}", state.rules_events);
+        };
+        let kinds = [first.kind, second.kind];
+        assert!(kinds.contains(&RulesEventKind::LandEntered));
+        assert!(kinds.contains(&RulesEventKind::LandPlayed));
+        assert_eq!(first.batch, second.batch);
+        assert_ne!(first.id, second.id);
+        assert!(state.players[0].hand.is_empty());
+        assert_eq!(state.players[0].mana_pool.total(), 0);
+        let orders = legal_actions(&state);
+        assert_eq!(
+            orders
+                .iter()
+                .filter(|action| matches!(action, Action::OrderTriggers { .. }))
+                .count(),
+            6
+        );
+        assert!(orders
+            .iter()
+            .all(|action| matches!(action, Action::OrderTriggers { .. } | Action::Concede)));
+
+        let mut mana_first = state.clone();
+        apply(
+            &mut mana_first,
+            Action::OrderTriggers {
+                ordering: vec![(flubs, 0), (provisioner, 0), (cobra, 0)],
+            },
+        );
+        assert_eq!(triggered_sources(&mana_first), [flubs, provisioner, cobra]);
+
+        resolve_one(&mut mana_first);
+        let mana_request = decision(&mana_first, 0).unwrap();
+        assert_eq!(mana_request.options, Color::ALL.map(Answer::Mana));
+        submit(&mut mana_first, 0, Answer::Mana(Color::Black));
+        assert_eq!(mana_first.players[0].mana_pool.black, 1);
+        assert!(mana_first
+            .battlefield
+            .iter()
+            .all(|id| !mana_first.objects[id].is_token));
+
+        apply(
+            &mut state,
+            Action::OrderTriggers {
+                ordering: vec![(flubs, 0), (cobra, 0), (provisioner, 0)],
+            },
+        );
+        assert_eq!(triggered_sources(&state), [flubs, cobra, provisioner]);
+        resolve_one(&mut state);
+        let request = decision(&state, 0).unwrap();
+        assert_eq!(request.options, [Answer::Mode(0), Answer::Mode(1)]);
+        let treasure_mode = mode(&request, "Treasure");
+        assert_eq!(state.players[0].mana_pool.total(), 0);
+        assert!(legal_actions(&state).is_empty());
+        let before = serde_json::to_value(&state).unwrap();
+        rules::apply_action(&mut state, &Action::PassPriority);
+        for (revision, chooser, answer, error) in [
+            (
+                request.revision.wrapping_sub(1),
+                0,
+                treasure_mode.clone(),
+                Error::Stale,
+            ),
+            (request.revision, 1, treasure_mode.clone(), Error::Unauthorized),
+            (request.revision, 0, Answer::Mode(2), Error::Illegal),
+        ] {
+            assert_eq!(
+                rules::respond_decision(&mut state, revision, chooser, answer),
+                Err(error)
+            );
+        }
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+
+        let mut restored = game(2);
+        restored.restore(state.snapshot());
+        assert_eq!(decision(&restored, 0), Some(request));
+        submit(&mut restored, 0, treasure_mode);
+        let treasure = assert_token(&restored, "Treasure");
+        assert_eq!(restored.players[0].mana_pool.total(), 0);
+
+        let ability_index = Color::ALL
+            .iter()
+            .position(|color| *color == Color::White)
+            .unwrap();
+        let stack = triggered_sources(&restored);
+        apply(
+            &mut restored,
+            Action::ActivateManaAbility {
+                object_id: treasure,
+                ability_index,
+            },
+        );
+        assert_eq!(triggered_sources(&restored), stack);
+        assert!(!restored.battlefield.contains(&treasure));
+        assert_eq!(restored.players[0].mana_pool.white, 1);
+        resolve_one(&mut restored);
+        submit(&mut restored, 0, Answer::Mana(Color::Black));
+        assert_eq!(restored.players[0].mana_pool.black, 1);
+        resolve_one(&mut restored);
+        assert_eq!(restored.players[0].hand, [draw]);
+        assert!(restored.stack.is_empty());
+        assert!(decision(&restored, 0).is_none());
+    }
+
+    #[test]
+    fn cast_triggers_stack_in_active_then_nonactive_player_order() {
+        let mut state = game(3);
+        state.active_player = 1;
+        state.priority_player = 1;
+        let clockwise = state.create_card_in_zone(ids::RHYSTIC_STUDY, 2, ZoneType::Battlefield);
+        let second_clockwise =
+            state.create_card_in_zone(ids::MYSTIC_REMORA, 2, ZoneType::Battlefield);
+        let first_seat = state.create_card_in_zone(ids::RHYSTIC_STUDY, 0, ZoneType::Battlefield);
+        let flubs = state.create_card_in_zone(ids::FLUBS_THE_FOOL, 1, ZoneType::Battlefield);
+        let spell = state.create_card_in_zone(ids::EXPLORATION, 1, ZoneType::Hand);
+        state.players[1].mana_pool.add_color(Color::Green, 1);
+
+        apply(
+            &mut state,
+            Action::CastSpell {
+                object_id: spell,
+                targets: vec![],
+            },
+        );
+        assert_eq!(triggered_sources(&state), [flubs]);
+        assert_eq!(state.priority_player, 2);
+        apply(
+            &mut state,
+            Action::OrderTriggers {
+                ordering: vec![(second_clockwise, 0), (clockwise, 0)],
+            },
+        );
+        assert_eq!(state.stack.len(), 5);
+        assert_eq!(
+            triggered_sources(&state),
+            [flubs, second_clockwise, clockwise, first_seat]
+        );
+        assert_eq!(state.priority_player, 1);
+    }
 }
