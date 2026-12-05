@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "corpus_version": "scryfall-oracle-2026-12-04-preset-union",
+  "fetched_on": "2026-12-05",
+  "card_source": {
+    "provider": "Scryfall Oracle Cards",
+    "index_url": "https://api.scryfall.com/bulk-data/27bf3214-1271-490b-bdfe-c0be6c23d02e",
+    "updated_at": "2026-12-04T22:02:02.326+00:00",
+    "download_url": "https://data.scryfall.io/oracle-cards/oracle-cards-20261204220202.jsonl.gz",
+    "sha256": "cc00432cfb958a4bbc8f5912ec497755bffdc4259b28c6975d70fae3f5dbbbdb"
+  },
+  "rules_source": {
+    "provider": "Wizards of the Coast",
+    "edition": "2026-11-06",
+    "download_url": "https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt",
+    "sha256": "524f5195a1e5f54bb13c735edf399ac717a4458e2713f398d1a3e6877186b829"
+  },
+  "projection": {
+    "sha256": "d22403d9b8447d426b3bea89f5ad3a4bd95cd95287f69099b1d0fad01eb53165"
+  },
+  "aliases": {
+    "Bridge of Khazad-dum": "Ensnaring Bridge",
+    "Bucklebury Ferry": "Oboro, Palace in the Clouds",
+    "Miku, Lost but Singing": "Azusa, Lost but Seeking",
+    "Renfield, Delusional Minion": "Eruth, Tormented Prophet"
+  },
+  "without_oracle_record": {
+    "Rancor Beast": "Original legacy fixture without an Oracle identity"
+  }
+}

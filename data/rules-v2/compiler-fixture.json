@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "corpus_version": "original-compiler-fixture-1",
+  "cards": [
+    {
+      "oracle_id": "local-fixture-lantern",
+      "printing_id": "local-fixture-lantern-1",
+      "name": "Lantern of the New Moon",
+      "layout": "normal",
+      "legacy_names": [],
+      "faces": [
+        {
+          "name": "Lantern of the New Moon",
+          "type_line": "Artifact",
+          "oracle_text": "{T}: Add {C}.",
+          "mana_cost": "{1}",
+          "power": null,
+          "toughness": null
+        }
+      ]
+    },
+    {
+      "oracle_id": "local-fixture-lecture",
+      "printing_id": "local-fixture-lecture-1",
+      "name": "Moonlit Lecture",
+      "layout": "normal",
+      "legacy_names": [],
+      "faces": [
+        {
+          "name": "Moonlit Lecture",
+          "type_line": "Sorcery",
+          "oracle_text": "Draw a card.",
+          "mana_cost": "{U}",
+          "power": null,
+          "toughness": null
+        }
+      ]
+    },
+    {
+      "oracle_id": "local-fixture-tinkerer",
+      "printing_id": "local-fixture-tinkerer-1",
+      "name": "Sanguine Tinkerer",
+      "layout": "normal",
+      "legacy_names": [],
+      "faces": [
+        {
+          "name": "Sanguine Tinkerer",
+          "type_line": "Creature — Human Artificer",
+          "oracle_text": "Ward {3}\nWhen this creature enters, draw a card.",
+          "mana_cost": "{4}{B}",
+          "power": "3",
+          "toughness": "4"
+        }
+      ]
+    },
+    {
+      "oracle_id": "local-fixture-gate",
+      "printing_id": "local-fixture-gate-1",
+      "name": "Aster Gate // Aster Sentinel",
+      "layout": "modal_dfc",
+      "legacy_names": [],
+      "faces": [
+        {
+          "name": "Aster Gate",
+          "type_line": "Land",
+          "oracle_text": "This land enters tapped.\n{T}: Add {G}.",
+          "mana_cost": "",
+          "power": null,
+          "toughness": null
+        },
+        {
+          "name": "Aster Sentinel",
+          "type_line": "Creature — Human Soldier",
+          "oracle_text": "Vigilance",
+          "mana_cost": "{3}{G}",
+          "power": "3",
+          "toughness": "4"
+        }
+      ]
+    }
+  ]
+}

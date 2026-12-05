@@ -1,3 +1,4 @@
 /target
 .scryfall_cache/
 tui_screenshots/
+/data/rules-v2/preset-oracle.json

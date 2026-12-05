@@ -1,0 +1,716 @@
+use super::{
+    parse_mana_cost, supported_keyword, Ability, Capability, Compiler, DiagnosticKind, SourceSpan,
+};
+use crate::card::{
+    effects::{Condition, PredefinedToken},
+    ActivatedAbility, CardType, Effect, ManaAbility, TargetSpec, TriggerCondition,
+};
+use crate::layers::StaticAbility;
+use crate::mana::{Color, ManaCost};
+
+#[derive(Clone, Copy)]
+pub(super) struct Text<'a> {
+    raw: &'a str,
+    start: usize,
+}
+
+impl<'a> Text<'a> {
+    pub(super) fn span(self) -> SourceSpan {
+        SourceSpan {
+            start: self.start,
+            end: self.start + self.raw.len(),
+        }
+    }
+
+    pub(super) fn trim(self) -> Self {
+        let left = self.raw.trim_start();
+        Self {
+            start: self.start + (self.raw.len() - left.len()),
+            raw: left.trim_end(),
+        }
+    }
+
+    fn head(self, end: usize) -> Self {
+        Self {
+            raw: &self.raw[..end],
+            ..self
+        }
+    }
+
+    fn tail(self, skip: usize) -> Self {
+        Self {
+            raw: &self.raw[skip..],
+            start: self.start + skip,
+        }
+    }
+
+    fn strip_prefix(self, prefix: &str) -> Option<Self> {
+        self.raw
+            .get(..prefix.len())
+            .filter(|part| part.eq_ignore_ascii_case(prefix))
+            .map(|_| self.tail(prefix.len()))
+    }
+
+    fn split(self, delimiter: &str) -> Option<(Self, Self)> {
+        let index = self.raw.to_ascii_lowercase().find(delimiter)?;
+        Some((self.head(index), self.tail(index + delimiter.len())))
+    }
+
+    fn sentence(self) -> (Self, Option<Self>) {
+        let Some(end) = self.raw.match_indices('.').find_map(|(index, _)| {
+            self.raw[index + 1..]
+                .starts_with(char::is_whitespace)
+                .then_some(index + 1)
+        }) else {
+            return (self, None);
+        };
+        (self.head(end), Some(self.tail(end).trim()))
+    }
+
+    fn without_period(self) -> &'a str {
+        self.raw.strip_suffix('.').unwrap_or(self.raw)
+    }
+
+    fn is_empty(self) -> bool {
+        self.raw.is_empty()
+    }
+
+    fn is(self, phrase: &str) -> bool {
+        self.without_period().eq_ignore_ascii_case(phrase)
+    }
+}
+
+pub(super) fn compile_text(compiler: &mut Compiler<'_>) {
+    let source = compiler.face.oracle_text;
+    let masked = mask_reminders(compiler, source);
+    let text = Text {
+        raw: &masked,
+        start: 0,
+    }
+    .trim();
+    let spell = compiler
+        .definition
+        .card_types
+        .iter()
+        .any(|ty| matches!(ty, CardType::Instant | CardType::Sorcery));
+    if spell {
+        if text.is_empty() {
+            compiler.error(
+                text,
+                Capability::Effect,
+                DiagnosticKind::Invalid,
+                "A spell needs a resolution clause",
+            );
+        } else if let Some(effect) = parse_effect(compiler, text, 0) {
+            if let Some(program) = compiler.lower(text, &effect) {
+                compiler.oracle_ability(text, Ability::Spell { effect, program });
+            }
+        }
+        return;
+    }
+
+    let mut offset = 0;
+    let mut lines = text.raw.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        let start = offset;
+        offset += line.len();
+        while let Some(mode) = lines.next_if(|next| next.trim_start().starts_with('•')) {
+            offset += mode.len();
+        }
+        let clause = text.tail(start).head(offset - start).trim();
+        if !clause.is_empty() {
+            compile_permanent_ability(compiler, clause);
+        }
+    }
+}
+
+/// Mask balanced parenthetical reminder text without changing any byte offsets.
+fn mask_reminders(compiler: &mut Compiler<'_>, source: &str) -> String {
+    let mut output = source.as_bytes().to_vec();
+    let text = Text {
+        raw: source,
+        start: 0,
+    };
+    let mut opening = None;
+    let mut depth = 0;
+    let mut line_start = 0;
+    let mut quoted = false;
+    for (index, ch) in source.char_indices() {
+        match ch {
+            '"' | '“' | '”' if depth == 0 => quoted = !quoted,
+            '(' if !quoted => {
+                if depth == 0 {
+                    opening = Some(index);
+                }
+                depth += 1;
+            }
+            ')' if !quoted => {
+                if let Some(start) = opening {
+                    depth -= 1;
+                    if depth != 0 {
+                        continue;
+                    }
+                    let before = &output[line_start..start];
+                    let inside = Text {
+                        raw: &source[(start + 1)..index],
+                        start: start + 1,
+                    }
+                    .trim();
+                    if before.iter().all(|b| b.is_ascii_whitespace()) {
+                        let implicit_mana = tap_mana(inside).is_some_and(|ability| {
+                            compiler.definition.mana_abilities.contains(&ability)
+                        });
+                        if !implicit_mana {
+                            compiler.error(
+                                text.tail(start).head(index + 1 - start),
+                                Capability::Reminder,
+                                DiagnosticKind::Unsupported,
+                                "Standalone reminder has no supported implicit ability",
+                            );
+                        }
+                    }
+                    output[start..=index].fill(b' ');
+                    opening = None;
+                } else {
+                    compiler.error(
+                        text.tail(index).head(1),
+                        Capability::Reminder,
+                        DiagnosticKind::Invalid,
+                        "Unmatched closing parenthesis",
+                    );
+                }
+            }
+            '\n' if depth == 0 => line_start = index + 1,
+            _ => {}
+        }
+    }
+    if let Some(start) = opening {
+        compiler.error(
+            text.tail(start),
+            Capability::Reminder,
+            DiagnosticKind::Invalid,
+            "Unclosed parenthetical reminder",
+        );
+    }
+    String::from_utf8(output).expect("reminders are removed at character boundaries")
+}
+
+fn compile_permanent_ability(compiler: &mut Compiler<'_>, mut text: Text<'_>) {
+    let name = compiler.face.name;
+    while !text.is_empty() {
+        let (first, remaining) = text.sentence();
+        if first.is("You may play an additional land on each of your turns") {
+            compiler.oracle_ability(
+                first,
+                Ability::Static(StaticAbility::ExtraLandDrops { count: 1 }),
+            );
+        } else if is_self_tapped(first, name, &compiler.definition.card_types) {
+            compiler.oracle_ability(first, Ability::EntersTapped);
+        } else {
+            compile_single_ability(compiler, text);
+            return;
+        }
+        let Some(rest) = remaining else { return };
+        text = rest;
+    }
+}
+
+fn self_names<'a>(name: &'a str, types: &[CardType]) -> Vec<&'a str> {
+    let mut names = vec![name, "This permanent"];
+    for (ty, reference) in [
+        (CardType::Creature, "This creature"),
+        (CardType::Artifact, "This artifact"),
+        (CardType::Enchantment, "This enchantment"),
+        (CardType::Land, "This land"),
+    ] {
+        if types.contains(&ty) {
+            names.push(reference);
+        }
+    }
+    names
+}
+
+fn is_self_tapped(text: Text<'_>, name: &str, types: &[CardType]) -> bool {
+    self_names(name, types).iter().any(|source| {
+        text.strip_prefix(source).is_some_and(|rest| {
+            rest.is(" enters tapped") || rest.is(" enters the battlefield tapped")
+        })
+    })
+}
+
+fn compile_single_ability(compiler: &mut Compiler<'_>, text: Text<'_>) {
+    if let Some(ability) = tap_mana(text) {
+        compiler.oracle_ability(text, Ability::Mana(ability));
+    } else if let Some(body) = text.strip_prefix("Landfall — ") {
+        // Landfall is an ability word. Only expand it when the event it labels matches.
+        compile_trigger(compiler, text, body, true);
+    } else if ["when ", "whenever ", "at "]
+        .iter()
+        .any(|word| text.strip_prefix(word).is_some())
+    {
+        compile_trigger(compiler, text, text, false);
+    } else if let Some((cost, body)) = text.split(":") {
+        compile_activation(compiler, text, cost.trim(), body.trim());
+    } else if text
+        .raw
+        .split(',')
+        .next()
+        .and_then(|kw| supported_keyword(kw.trim()))
+        .is_some()
+        || supported_keyword(text.without_period()).is_some()
+    {
+        compile_keywords(compiler, text);
+    } else {
+        let capability = if ["as ", "if ", "instead", "enters"]
+            .iter()
+            .any(|word| text.split(word).is_some())
+        {
+            Capability::Replacement
+        } else if text.raw.split_whitespace().count() <= 2 || text.split(" — ").is_some() {
+            Capability::Keyword
+        } else {
+            Capability::Static
+        };
+        compiler.error(
+            text,
+            capability,
+            DiagnosticKind::Unsupported,
+            "Unrecognized or unsupported permanent ability",
+        );
+    }
+}
+
+fn compile_keywords(compiler: &mut Compiler<'_>, mut text: Text<'_>) {
+    loop {
+        let (one, rest) = text
+            .split(",")
+            .map_or((text, None), |(one, rest)| (one, Some(rest)));
+        let one = one.trim();
+        if let Some(keyword) = supported_keyword(one.without_period()) {
+            compiler.oracle_ability(one, Ability::Intrinsic(keyword));
+        } else {
+            compiler.error(
+                one,
+                Capability::Keyword,
+                DiagnosticKind::Unsupported,
+                "Keyword lacks an audited R3 implementation",
+            );
+        }
+        let Some(next) = rest else { return };
+        text = next.trim();
+    }
+}
+
+fn fixed_mana(effect: Text<'_>) -> Option<ManaAbility> {
+    use ManaAbility::*;
+    if let Some(symbol) = effect.strip_prefix("add ") {
+        if symbol.is("{c}") {
+            return Some(TapForColorless);
+        }
+        if symbol.is("{c}{c}") {
+            return Some(TapForColorlessAmount(2));
+        }
+        if symbol.is("{c}{c}{c}") {
+            return Some(TapForColorlessAmount(3));
+        }
+        for (letter, color) in [
+            ("w", Color::White),
+            ("u", Color::Blue),
+            ("b", Color::Black),
+            ("r", Color::Red),
+            ("g", Color::Green),
+        ] {
+            if symbol.is(&format!("{{{letter}}}")) {
+                return Some(TapForColor(color));
+            }
+        }
+    }
+    None
+}
+
+fn tap_mana(text: Text<'_>) -> Option<ManaAbility> {
+    fixed_mana(text.strip_prefix("{t}:")?.trim())
+}
+
+fn compile_activation(compiler: &mut Compiler<'_>, text: Text<'_>, cost: Text<'_>, body: Text<'_>) {
+    let (mana, tap) = if cost.raw.eq_ignore_ascii_case("{t}") {
+        (Some(ManaCost::zero()), true)
+    } else if let Some((amount, tap)) = cost.split(",") {
+        (
+            parse_mana_cost(amount.trim().raw),
+            tap.trim().raw.eq_ignore_ascii_case("{t}"),
+        )
+    } else {
+        (parse_mana_cost(cost.raw), false)
+    };
+    let valid_cost_shape = cost.split(",").is_none() || tap;
+    let mana = mana
+        .filter(|mana| valid_cost_shape && mana.colors().is_empty() && (tap || mana.generic > 0));
+    if mana.is_none() {
+        compiler.error(
+            cost,
+            Capability::Activation,
+            DiagnosticKind::Unsupported,
+            "Activation requires a tap or fixed generic mana cost with an optional tap",
+        );
+    }
+    let effect = parse_effect(compiler, body, 0);
+    if let (Some(cost_value), Some(effect)) = (mana, effect) {
+        if produces_mana(&effect) {
+            compiler.error(
+                body,
+                Capability::ManaAbility,
+                DiagnosticKind::Unsupported,
+                "An activated ability that produces mana cannot use stack resolution",
+            );
+            return;
+        }
+        if let Some(program) = compiler.lower(body, &effect) {
+            let ability = ActivatedAbility {
+                cost: cost_value,
+                requires_tap: tap,
+                sacrifice_cost: None,
+                life_cost: 0,
+                effect,
+                description: compiler.face.oracle_text[text.span().start..text.span().end]
+                    .to_owned(),
+            };
+            compiler.oracle_ability(text, Ability::Activated { ability, program });
+        }
+    }
+}
+
+fn produces_mana(effect: &Effect) -> bool {
+    match effect {
+        Effect::AddManaOfAnyColor { .. } => true,
+        Effect::Multiple(effects)
+        | Effect::Modal {
+            choices: effects, ..
+        } => effects.iter().any(produces_mana),
+        Effect::Conditional {
+            if_true, if_false, ..
+        } => produces_mana(if_true) || if_false.as_deref().is_some_and(produces_mana),
+        _ => false,
+    }
+}
+
+fn compile_trigger(compiler: &mut Compiler<'_>, text: Text<'_>, trigger: Text<'_>, landfall: bool) {
+    use TriggerCondition::*;
+    let matched = [
+        (
+            "Whenever a land you control enters",
+            vec![ALandYouControlEnters],
+        ),
+        (
+            "Whenever a land you control enters the battlefield",
+            vec![ALandYouControlEnters],
+        ),
+        (
+            "Whenever a land enters under your control",
+            vec![ALandYouControlEnters],
+        ),
+        (
+            "Whenever a land enters the battlefield under your control",
+            vec![ALandYouControlEnters],
+        ),
+        (
+            "Whenever you play a land or cast a spell",
+            vec![YouPlayALand, YouCastSpell],
+        ),
+        (
+            "Whenever you cast a spell or play a land",
+            vec![YouCastSpell, YouPlayALand],
+        ),
+        ("Whenever you play a land", vec![YouPlayALand]),
+        ("Whenever you cast a spell", vec![YouCastSpell]),
+        (
+            "Whenever you cast a creature spell",
+            vec![YouCastCreatureSpell],
+        ),
+        (
+            "Whenever an opponent casts a spell",
+            vec![OpponentCastsSpell],
+        ),
+        (
+            "Whenever an opponent casts a noncreature spell",
+            vec![OpponentCastsNoncreatureSpell],
+        ),
+        ("Whenever you discard a card", vec![YouDiscardACard]),
+    ]
+    .into_iter()
+    .find_map(|(header, predicates)| {
+        trigger
+            .strip_prefix(header)
+            .and_then(|rest| rest.strip_prefix(","))
+            .map(|rest| (predicates, rest.trim()))
+    })
+    .or_else(|| {
+        self_names(compiler.face.name, &compiler.definition.card_types)
+            .into_iter()
+            .find_map(|source| {
+                let rest = trigger.strip_prefix("When ")?.strip_prefix(source)?;
+                let body = rest
+                    .strip_prefix(" enters,")
+                    .or_else(|| rest.strip_prefix(" enters the battlefield,"))?;
+                Some((vec![EntersBattlefield], body.trim()))
+            })
+    });
+
+    let Some((predicates, body)) =
+        matched.filter(|(predicates, _)| !landfall || predicates == &[ALandYouControlEnters])
+    else {
+        let split = trigger.split(",");
+        let header = split.map_or(trigger, |(head, _)| head);
+        compiler.error(
+            header,
+            Capability::Trigger,
+            DiagnosticKind::Unsupported,
+            "Unrecognized event predicate or mismatched ability word",
+        );
+        if let Some((_, effect)) = split {
+            parse_trigger_effect(compiler, effect.trim());
+        }
+        return;
+    };
+    if let Some(effect) = parse_trigger_effect(compiler, body) {
+        if let Some(program) = compiler.lower(body, &effect) {
+            compiler.oracle_ability(
+                text,
+                Ability::Triggered {
+                    predicates,
+                    effect,
+                    program,
+                },
+            );
+        }
+    }
+}
+
+fn parse_trigger_effect(compiler: &mut Compiler<'_>, body: Text<'_>) -> Option<Effect> {
+    if body.strip_prefix("if ").is_some() {
+        let split = body.split(",");
+        let condition = split.map_or(body, |(condition, _)| condition);
+        compiler.error(
+            condition,
+            Capability::Trigger,
+            DiagnosticKind::Unsupported,
+            "Intervening-if triggers require predicate evaluation at trigger time and resolution",
+        );
+        if let Some((_, effect)) = split {
+            parse_effect(compiler, effect, 0);
+        }
+        None
+    } else {
+        parse_effect(compiler, body, 0)
+    }
+}
+
+fn parse_effect(compiler: &mut Compiler<'_>, text: Text<'_>, depth: usize) -> Option<Effect> {
+    use Capability::{
+        Conditional, Discard, Draw, ManaAbility, ModeChoice, OptionalChoice, ResourceLimit, Search,
+        Sequence, Targeting, TokenCreation,
+    };
+    let text = text.trim();
+    if depth > 16 {
+        compiler.error(
+            text,
+            ResourceLimit,
+            DiagnosticKind::ResourceLimit,
+            "Clause nesting exceeds the R3 limit",
+        );
+        return None;
+    }
+
+    let nested = depth + 1;
+    if let Some(modes) = text.strip_prefix("choose one —") {
+        return compile_modes(compiler, modes, nested);
+    }
+
+    let (first, following) = text.sentence();
+    let first = first.trim();
+    let condition = first
+        .strip_prefix("if you have no cards in hand, ")
+        .or_else(|| {
+            let (effect, suffix) = first.split(" if ")?;
+            (suffix.is("you have no cards in hand") && effect.split(",").is_none())
+                .then_some(effect)
+        });
+
+    if let Some(if_empty) = condition {
+        let (alternative, after) = match following {
+            Some(next) => match next.strip_prefix("otherwise, ") {
+                Some(rest) => {
+                    let (other, after) = rest.sentence();
+                    (Some(other), after)
+                }
+                None => (None, Some(next)),
+            },
+            None => (None, None),
+        };
+        let yes = parse_effect(compiler, if_empty, nested);
+        let no = alternative.map(|other| parse_effect(compiler, other, nested));
+        let after = after.map(|tail| parse_effect(compiler, tail, nested));
+        let (if_true, if_false, after) = match (yes, no, after) {
+            (Some(if_true), if_false @ (None | Some(Some(_))), after @ (None | Some(Some(_)))) => {
+                (if_true, if_false.flatten(), after.flatten())
+            }
+            _ => return None,
+        };
+        let branch = Effect::Conditional {
+            condition: Condition::HandIsEmpty,
+            if_true: Box::new(if_true),
+            if_false: if_false.map(Box::new),
+        };
+        return Some(match after {
+            Some(after) => sequence(branch, after),
+            None => branch,
+        });
+    }
+
+    // Each sentence after a conditional is still parsed, even when a previous one fails.
+    if let Some(rest) = following {
+        return compile_sequence(compiler, first, rest, nested);
+    }
+    if text.raw.to_ascii_lowercase().ends_with(", then") {
+        compiler.error(
+            text,
+            Sequence,
+            DiagnosticKind::Invalid,
+            "Expected an instruction after the sequence separator",
+        );
+        return None;
+    }
+    if let Some((first, rest)) = text.split(", then ") {
+        return compile_sequence(compiler, first, rest, nested);
+    }
+
+    if text.is("draw a card") || text.is("draw one card") {
+        Some(Effect::DrawCards { count: 1 })
+    } else if text.is("discard a card") || text.is("discard one card") {
+        Some(Effect::DiscardCards {
+            count: 1,
+            target: TargetSpec::Controller,
+        })
+    } else if text.is("create a food token or a treasure token")
+        || text.is("create a treasure token or a food token")
+    {
+        let food_first = text.strip_prefix("create a food").is_some();
+        let tokens = if food_first {
+            [PredefinedToken::Food, PredefinedToken::Treasure]
+        } else {
+            [PredefinedToken::Treasure, PredefinedToken::Food]
+        };
+        Some(Effect::Modal {
+            choices: tokens.into_iter().map(token).collect(),
+            choose_count: 1,
+        })
+    } else if text.is("create a food token") {
+        Some(token(PredefinedToken::Food))
+    } else if text.is("create a treasure token") {
+        Some(token(PredefinedToken::Treasure))
+    } else if text.is("add one mana of any color") {
+        Some(Effect::AddManaOfAnyColor { amount: 1 })
+    } else {
+        let (capability, kind) = if text.strip_prefix("otherwise").is_some() {
+            (Conditional, DiagnosticKind::Ambiguous)
+        } else if text.strip_prefix("if ").is_some() || text.split(" if ").is_some() {
+            (Conditional, DiagnosticKind::Unsupported)
+        } else if text.strip_prefix("choose ").is_some() {
+            (ModeChoice, DiagnosticKind::Unsupported)
+        } else if text.strip_prefix("you may ").is_some() {
+            (OptionalChoice, DiagnosticKind::Unsupported)
+        } else if text.strip_prefix("draw ").is_some() {
+            (Draw, DiagnosticKind::Unsupported)
+        } else if text.strip_prefix("discard ").is_some() {
+            (Discard, DiagnosticKind::Unsupported)
+        } else if text.strip_prefix("create ").is_some() {
+            (TokenCreation, DiagnosticKind::Unsupported)
+        } else if text.strip_prefix("add ").is_some() {
+            (ManaAbility, DiagnosticKind::Unsupported)
+        } else if text.strip_prefix("search ").is_some() {
+            (Search, DiagnosticKind::Unsupported)
+        } else if text.split("target").is_some() {
+            (Targeting, DiagnosticKind::Unsupported)
+        } else {
+            (Capability::Effect, DiagnosticKind::Unsupported)
+        };
+        compiler.error(
+            text,
+            capability,
+            kind,
+            "Resolution clause has no supported translation",
+        );
+        None
+    }
+}
+
+fn compile_sequence(
+    compiler: &mut Compiler<'_>,
+    first: Text<'_>,
+    rest: Text<'_>,
+    depth: usize,
+) -> Option<Effect> {
+    let a = parse_effect(compiler, first, depth);
+    let b = parse_effect(compiler, rest, depth);
+    Some(sequence(a?, b?))
+}
+
+fn sequence(first: Effect, rest: Effect) -> Effect {
+    let mut effects = match first {
+        Effect::Multiple(ops) => ops,
+        op => vec![op],
+    };
+    match rest {
+        Effect::Multiple(ops) => effects.extend(ops),
+        op => effects.push(op),
+    }
+    Effect::Multiple(effects)
+}
+
+fn token(token_type: PredefinedToken) -> Effect {
+    Effect::CreatePredefinedToken {
+        token_type,
+        count: 1,
+    }
+}
+
+fn compile_modes(compiler: &mut Compiler<'_>, text: Text<'_>, depth: usize) -> Option<Effect> {
+    let mut modes = Vec::new();
+    let mut offset = 0;
+    let mut complete = true;
+    for mode in text.raw.split('•') {
+        let part = text.tail(offset).head(mode.len()).trim();
+        if offset == 0 {
+            if !part.is_empty() {
+                compiler.error(
+                    part,
+                    Capability::ModeChoice,
+                    DiagnosticKind::Invalid,
+                    "Expected the first mode to start with a bullet",
+                );
+                complete = false;
+            }
+        } else {
+            let effect = parse_effect(compiler, part, depth);
+            complete &= effect.is_some();
+            modes.extend(effect);
+        }
+        offset += mode.len() + '•'.len_utf8();
+    }
+    if complete && (2..=32).contains(&modes.len()) {
+        Some(Effect::Modal {
+            choices: modes,
+            choose_count: 1,
+        })
+    } else {
+        if complete {
+            compiler.error(
+                text,
+                Capability::ModeChoice,
+                DiagnosticKind::Invalid,
+                "A single-mode choice needs between two and 32 alternatives",
+            );
+        }
+        None
+    }
+}

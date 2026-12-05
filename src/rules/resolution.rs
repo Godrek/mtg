@@ -52,7 +52,9 @@ pub fn valid_decision_boundary(state: &GameState) -> bool {
     let Some(exec) = &state.rules_v2 else {
         return !state.resolving_v2 && state.resolving_entry.is_none();
     };
-    if exec.revision() == u32::MAX { return false; }
+    if exec.revision() == u32::MAX {
+        return false;
+    }
     if !exec.is_pending() {
         return !state.resolving_v2 && state.resolving_entry.is_none();
     }
@@ -62,7 +64,9 @@ pub fn valid_decision_boundary(state: &GameState) -> bool {
     state.resolving_v2
         && entry.controller < state.players.len()
         && entry.controller == exec.chooser()
-        && exec.view(state, entry.controller).is_some_and(|request| !request.options.is_empty())
+        && exec
+            .view(state, entry.controller)
+            .is_some_and(|request| !request.options.is_empty())
         && program_for(state, entry).is_some_and(|p| exec.matches_program(&p))
 }
 
@@ -111,19 +115,50 @@ pub(super) fn resolve_top_of_stack(state: &mut GameState) {
         None => return,
     };
 
-    if state.rules_v2.is_some() {
+    if let Some(execution) = &state.rules_v2 {
+        let strict = execution.strict;
         state.resolving_v2 = true;
         if let Some(program) = program_for(state, &entry) {
             let mut exec = state.rules_v2.replace(Default::default()).unwrap();
             let controller = entry.controller;
             state.resolving_entry = Some(entry);
-            exec.start(state, exec.revision(), controller, program)
-                .expect("validated stack program");
+            if let Err(error) = exec.start(state, exec.revision(), controller, program) {
+                if strict {
+                    exec.rejected_stack_entry =
+                        state.resolving_entry.as_ref().map(|entry| entry.id);
+                    state.rules_v2 = Some(exec);
+                    return;
+                }
+                panic!("invalid stack program: {error:?}");
+            }
             let pending = exec.is_pending();
             state.rules_v2 = Some(exec);
             if !pending {
                 finish_program(state);
             }
+            return;
+        }
+        if strict {
+            // A permanent spell enters through the shared battlefield operation.
+            // Every other stack entry must have run an interpreter program above.
+            if let StackSource::Spell(id) = entry.source {
+                if let Some(def) = state
+                    .objects
+                    .get(&id)
+                    .and_then(|object| state.card_db().get(object.card_def_id))
+                    .filter(|def| {
+                        is_permanent_spell(def)
+                            && def.spell_effect.is_none()
+                            && !state.stack_effects.contains_key(&entry.id)
+                    })
+                    .cloned()
+                {
+                    enter_permanent(state, id, &entry.targets, entry.controller, &def);
+                    finish_resolution(state);
+                    return;
+                }
+            }
+            state.rules_v2.as_mut().unwrap().rejected_stack_entry = Some(entry.id);
             return;
         }
     }
@@ -182,62 +217,72 @@ fn resolve_spell(
         db.get(inst.card_def_id).unwrap().clone()
     };
 
-    if def.is_creature()
-        || def.card_types.contains(&CardType::Artifact)
-        || def.card_types.contains(&CardType::Enchantment)
-        || def.card_types.contains(&CardType::Planeswalker)
-    {
-        state.move_object(obj_id, ZoneType::Stack, ZoneType::Battlefield);
-        if let Some(inst) = state.objects.get_mut(&obj_id) {
-            inst.controller = controller;
-        }
-
-        // Planeswalker: enter with starting loyalty counters
-        if def.card_types.contains(&CardType::Planeswalker) {
-            if let Some(loyalty) = def.starting_loyalty {
-                if let Some(inst) = state.objects.get_mut(&obj_id) {
-                    inst.loyalty_counters = loyalty;
-                }
-            }
-        }
-
-        // Aura attachment: when an aura spell resolves, attach it to its target
-        if def.is_aura() {
-            if let Some(Target::Object(target_id)) = targets.first() {
-                // Set attachment relationship
-                if let Some(aura_inst) = state.objects.get_mut(&obj_id) {
-                    aura_inst.attached_to = Some(*target_id);
-                }
-                if let Some(target_inst) = state.objects.get_mut(target_id) {
-                    if !target_inst.attachments.contains(&obj_id) {
-                        target_inst.attachments.push(obj_id);
-                    }
-                }
-            }
-        }
-
-        // Apply ETB replacement effects (CR 614): enters tapped, enters with counters, etc.
-        state.apply_etb_replacements(obj_id);
-
-        // Refresh continuous effects when a permanent enters the battlefield.
-        state.refresh_continuous_effects();
-
-        // Queue ETB triggered abilities
-        let _ = super::triggers::fire_triggers(
-            state,
-            TriggerCondition::EntersBattlefield,
-            Some(obj_id),
-        );
-        // Fire "whenever a creature enters" watcher triggers on other permanents
-        if def.is_creature() {
-            super::triggers::check_triggers(state, TriggerCondition::ACreatureEnters, None);
-            let _ = super::triggers::flush_triggers(state);
-        }
+    if is_permanent_spell(&def) {
+        enter_permanent(state, obj_id, targets, controller, &def);
     } else {
         if let Some(ref effect) = def.spell_effect {
             super::effects::resolve_effect(state, effect, controller, targets, Some(obj_id));
         }
         finish_spell(state, obj_id);
+    }
+}
+
+fn is_permanent_spell(def: &crate::card::CardDef) -> bool {
+    def.is_creature()
+        || def.is_artifact()
+        || def.is_enchantment()
+        || def.card_types.contains(&CardType::Planeswalker)
+}
+
+fn enter_permanent(
+    state: &mut GameState,
+    obj_id: ObjectId,
+    targets: &[Target],
+    controller: PlayerIndex,
+    def: &crate::card::CardDef,
+) {
+    state.move_object(obj_id, ZoneType::Stack, ZoneType::Battlefield);
+    if let Some(inst) = state.objects.get_mut(&obj_id) {
+        inst.controller = controller;
+    }
+
+    // Planeswalker: enter with starting loyalty counters
+    if def.card_types.contains(&CardType::Planeswalker) {
+        if let Some(loyalty) = def.starting_loyalty {
+            if let Some(inst) = state.objects.get_mut(&obj_id) {
+                inst.loyalty_counters = loyalty;
+            }
+        }
+    }
+
+    // Aura attachment: when an aura spell resolves, attach it to its target
+    if def.is_aura() {
+        if let Some(Target::Object(target_id)) = targets.first() {
+            // Set attachment relationship
+            if let Some(aura_inst) = state.objects.get_mut(&obj_id) {
+                aura_inst.attached_to = Some(*target_id);
+            }
+            if let Some(target_inst) = state.objects.get_mut(target_id) {
+                if !target_inst.attachments.contains(&obj_id) {
+                    target_inst.attachments.push(obj_id);
+                }
+            }
+        }
+    }
+
+    // Apply ETB replacement effects (CR 614): enters tapped, enters with counters, etc.
+    state.apply_etb_replacements(obj_id);
+
+    // Refresh continuous effects when a permanent enters the battlefield.
+    state.refresh_continuous_effects();
+
+    // Queue ETB triggered abilities
+    let _ =
+        super::triggers::fire_triggers(state, TriggerCondition::EntersBattlefield, Some(obj_id));
+    // Fire "whenever a creature enters" watcher triggers on other permanents
+    if def.is_creature() {
+        super::triggers::check_triggers(state, TriggerCondition::ACreatureEnters, None);
+        let _ = super::triggers::flush_triggers(state);
     }
 }
 
@@ -318,6 +363,48 @@ pub fn lower_decision_program(
         effects::{Condition, PredefinedToken},
         Effect, TargetSpec,
     };
+    fn describe(body: &[Instruction]) -> String {
+        body.iter()
+            .map(|instruction| match instruction {
+                Instruction::Sequence(body) => describe(body),
+                Instruction::ChooseMode(modes) => format!(
+                    "Choose one ({})",
+                    modes
+                        .iter()
+                        .map(|m| describe(&m.body))
+                        .collect::<Vec<_>>()
+                        .join(" or ")
+                ),
+                Instruction::IfHandEmpty { empty, otherwise } => {
+                    let then = describe(empty);
+                    if otherwise.is_empty() {
+                        format!("If your hand is empty, {then}")
+                    } else {
+                        format!(
+                            "If your hand is empty, {then}. Otherwise, {}",
+                            describe(otherwise)
+                        )
+                    }
+                }
+                Instruction::Create(artifact) => format!("Create a {artifact:?} token"),
+                Instruction::Draw => "Draw a card".into(),
+                Instruction::GainLife(amount) => format!("Gain {amount} life"),
+                Instruction::ChooseHandCard {
+                    then: CardOperation::Discard,
+                } => "Discard a card".into(),
+                Instruction::ChooseColor {
+                    then: ColorOperation::AddMana { amount: 1 },
+                } => "Add one mana of any color".into(),
+                Instruction::ChooseColor {
+                    then: ColorOperation::AddMana { amount },
+                } => {
+                    format!("Add {amount} mana of any color")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", then ")
+    }
+
     fn lower(effect: &Effect, depth: usize, left: &mut usize) -> Result<Instruction, Error> {
         if depth > 16 || *left == 0 {
             return Err(Error::InvalidProgram);
@@ -335,11 +422,11 @@ pub fn lower_decision_program(
                 choose_count: 1,
             } if (1..=32).contains(&choices.len()) => {
                 let mut modes = Vec::new();
-                for (i, effect) in choices.iter().enumerate() {
+                for effect in choices {
                     let op = lower(effect, depth + 1, left)?;
                     let label = match &op {
                         Instruction::Create(a) => format!("{a:?}"),
-                        _ => format!("Mode {}", i + 1),
+                        _ => describe(std::slice::from_ref(&op)),
                     };
                     modes.push(Mode {
                         label,
@@ -361,6 +448,7 @@ pub fn lower_decision_program(
                     .into_iter()
                     .collect(),
             },
+            Effect::GainLife { amount: 3 } => Instruction::GainLife(3),
             Effect::DrawCards { count: 1 } => Instruction::Draw,
             Effect::DiscardCards {
                 count: 1,

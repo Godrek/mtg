@@ -57,10 +57,10 @@ Cards not in the sample database are fetched from the Scryfall API (behind the `
 ## Two-Tier Resolution
 
 When loading a deck:
-1. **Tier 1**: Check the hand-authored sample database (275+ cards, fully tested)
-2. **Tier 2**: Fall back to Scryfall API fetch + auto-parse oracle text
+1. Check the hand-authored sample database.
+2. The optional Scryfall importer can fetch and parse additional definitions.
 
-This means any Commander deck can be loaded -- known cards get full fidelity, unknown cards get best-effort parsing.
+The legacy importer uses best-effort semantics.
 
 ## Card Coverage Tracking
 
@@ -68,11 +68,7 @@ This means any Commander deck can be loaded -- known cards get full fidelity, un
 cargo run --release --bin goldfish -- --deck my_deck.txt --coverage
 ```
 
-Reports per-card coverage level:
-- `FullyImplemented` -- in sample database, no stub effects
-- `AutoParsed` -- loaded via Scryfall, auto-parsed
-- `Stubbed` -- has `Effect::Unimplemented` effects
-- `Unknown` -- couldn't be resolved
+This command inventories modeled legacy definitions. It counts missing definitions as unknown and checks nested effects for explicit stubs. For Oracle compilation, behavior evidence, and the measured preset corpus, see [the R3 gate](rules-v2/r3.md).
 
 ## Commander Prebuilt Decks
 

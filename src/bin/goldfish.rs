@@ -292,7 +292,7 @@ fn print_coverage_report(db: &CardDatabase, deck: &[CardId], commander: CardId) 
 
     let total = coverage.cards.len();
     println!(
-        "  Fully implemented: {}/{} ({:.0}%)",
+        "  Modeled in legacy database: {}/{} ({:.0}%)",
         fully,
         total,
         if total > 0 {

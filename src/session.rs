@@ -1,4 +1,7 @@
 //! Shared goldfish session, independent of terminal rendering.
+mod strict;
+pub use strict::{StrictError, StrictSession};
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -686,11 +689,18 @@ pub fn load_preset(preset: &str) -> (GameState, CardDatabase) {
     build_game(deck, commander, is_commander, db)
 }
 
+/// The exact library and commander used by a selectable Commander preset.
+pub fn commander_preset_roster(preset: &str) -> Option<(Vec<crate::card::CardId>, crate::card::CardId)> {
+    if !DECK_OPTIONS.iter().any(|option| option.key == preset) {
+        return None;
+    }
+    let (deck, commander, _) = resolve_preset(preset);
+    Some((deck, commander?))
+}
+
 /// Start a reproducible opt-in Commander game, including opening hands and mulligans.
 pub fn load_rules_v2_preset(preset: &str, seed: u32) -> Option<(GameState, CardDatabase)> {
-    if !DECK_OPTIONS.iter().any(|option| option.key == preset) { return None; }
-    let (deck, commander, _) = resolve_preset(preset);
-    let commander = commander?;
+    let (deck, commander) = commander_preset_roster(preset)?;
     let db = sample::build_sample_db();
     let mut state = GameState::new_commander(2);
     state.card_db = Some(Arc::new(db.clone()));

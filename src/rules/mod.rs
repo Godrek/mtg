@@ -771,6 +771,12 @@ fn has_static_ability_on_battlefield(
     })
 }
 
+fn gain_life(state: &mut GameState, player: PlayerIndex, amount: u32) {
+    let old = state.players[player].life;
+    state.players[player].life += amount as i32;
+    state.emit_event(GameEvent::LifeChanged { player, old, new: state.players[player].life });
+}
+
 /// Draw cards for a player, applying draw replacement effects.
 ///
 /// Replacement effect priority (only one applies per would-draw):

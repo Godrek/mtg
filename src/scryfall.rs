@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::card::*;
 use crate::game::CardDatabase;
 use crate::mana::{Color, ManaCost};
+use crate::oracle::shared::{keyword_ability, parse_type_line};
 
 // ---------------------------------------------------------------------------
 // Scryfall API response types
@@ -594,104 +595,8 @@ pub fn scryfall_to_card_defs(card: &ScryfallCard, front_id: CardId) -> (CardDef,
     (front, None)
 }
 
-// ---------------------------------------------------------------------------
-// Type line parser
-// ---------------------------------------------------------------------------
-
-/// Parse a Scryfall type line like "Legendary Creature — Human Soldier"
-/// into (supertypes, card_types, subtypes).
-fn parse_type_line(type_line: &str) -> (Vec<Supertype>, Vec<CardType>, Vec<Subtype>) {
-    let mut supertypes = Vec::new();
-    let mut card_types = Vec::new();
-    let mut subtypes = Vec::new();
-
-    // Split on " — " (em dash) or " - " (hyphen) using split_once
-    // for robustness (avoids manual byte-offset arithmetic for the
-    // multi-byte em dash character).
-    let (main_part, sub_part) = if let Some((main, sub)) = type_line.split_once(" — ") {
-        (main, Some(sub))
-    } else if let Some((main, sub)) = type_line.split_once(" - ") {
-        (main, Some(sub))
-    } else {
-        (type_line, None)
-    };
-
-    // Parse main types
-    for word in main_part.split_whitespace() {
-        match word {
-            "Legendary" => supertypes.push(Supertype::Legendary),
-            "Basic" => supertypes.push(Supertype::Basic),
-            "Snow" => supertypes.push(Supertype::Snow),
-            "Creature" => card_types.push(CardType::Creature),
-            "Instant" => card_types.push(CardType::Instant),
-            "Sorcery" => card_types.push(CardType::Sorcery),
-            "Enchantment" => card_types.push(CardType::Enchantment),
-            "Artifact" => card_types.push(CardType::Artifact),
-            "Planeswalker" => card_types.push(CardType::Planeswalker),
-            "Land" => card_types.push(CardType::Land),
-            _ => {} // "Tribal", "World", etc. — ignored
-        }
-    }
-
-    // Parse subtypes
-    if let Some(subs) = sub_part {
-        for sub in subs.split_whitespace() {
-            let sub = sub.trim();
-            if !sub.is_empty() {
-                // Check if it's a basic land subtype (implies mana production)
-                subtypes.push(Subtype(sub.to_string()));
-            }
-        }
-    }
-
-    (supertypes, card_types, subtypes)
-}
-
-// ---------------------------------------------------------------------------
-// Keyword parser
-// ---------------------------------------------------------------------------
-
-/// Map Scryfall keyword strings to our KeywordAbility enum.
 fn parse_keywords(keywords: &[String]) -> Vec<KeywordAbility> {
-    let mut result = Vec::new();
-    for kw in keywords {
-        if let Some(ability) = match kw.as_str() {
-            "Flying" => Some(KeywordAbility::Flying),
-            "First strike" => Some(KeywordAbility::FirstStrike),
-            "Double strike" => Some(KeywordAbility::DoubleStrike),
-            "Deathtouch" => Some(KeywordAbility::Deathtouch),
-            "Haste" => Some(KeywordAbility::Haste),
-            "Hexproof" => Some(KeywordAbility::Hexproof),
-            "Indestructible" => Some(KeywordAbility::Indestructible),
-            "Lifelink" => Some(KeywordAbility::Lifelink),
-            "Menace" => Some(KeywordAbility::Menace),
-            "Reach" => Some(KeywordAbility::Reach),
-            "Trample" => Some(KeywordAbility::Trample),
-            "Vigilance" => Some(KeywordAbility::Vigilance),
-            "Defender" => Some(KeywordAbility::Defender),
-            "Flash" => Some(KeywordAbility::Flash),
-            "Fear" => Some(KeywordAbility::Fear),
-            "Intimidate" => Some(KeywordAbility::Intimidate),
-            "Shroud" => Some(KeywordAbility::Shroud),
-            "Protection" => Some(KeywordAbility::Protection),
-            "Shadow" => Some(KeywordAbility::Shadow),
-            "Horsemanship" => Some(KeywordAbility::Horsemanship),
-            "Skulk" => Some(KeywordAbility::Skulk),
-            "Wither" => Some(KeywordAbility::Wither),
-            "Infect" => Some(KeywordAbility::Infect),
-            "Toxic" => Some(KeywordAbility::Toxic),
-            "Undying" => Some(KeywordAbility::Undying),
-            "Persist" => Some(KeywordAbility::Persist),
-            "Prowess" => Some(KeywordAbility::Prowess),
-            "Changeling" => Some(KeywordAbility::Changeling),
-            "Flanking" => Some(KeywordAbility::Flanking),
-            "Ward" => Some(KeywordAbility::Ward),
-            _ => None, // Unrecognized keywords silently ignored
-        } {
-            result.push(ability);
-        }
-    }
-    result
+    keywords.iter().filter_map(|word| keyword_ability(word)).collect()
 }
 
 // ---------------------------------------------------------------------------

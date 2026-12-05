@@ -1570,13 +1570,14 @@ pub struct DeckCoverage {
 }
 
 impl DeckCoverage {
-    /// Coverage percentage (fully implemented + auto-parsed / total).
+    /// Fraction with modeled definitions and no explicit unsupported effects.
+    /// This legacy inventory is independent of Oracle compiler certification.
     pub fn coverage_pct(&self) -> f64 {
         let total = self.cards.len();
         if total == 0 {
             return 100.0;
         }
-        let covered = self.fully_implemented + self.auto_parsed;
+        let covered = self.fully_implemented;
         (covered as f64 / total as f64) * 100.0
     }
 }
@@ -1613,7 +1614,7 @@ pub fn analyze_deck_coverage(card_names: &[&str], db: &CardDatabase) -> DeckCove
                 (CoverageLevel::Unknown, false)
             }
         } else {
-            (CoverageLevel::AutoParsed, false) // Would need Scryfall
+            (CoverageLevel::Unknown, false)
         };
 
         match level {
@@ -1643,20 +1644,48 @@ pub fn analyze_deck_coverage(card_names: &[&str], db: &CardDatabase) -> DeckCove
 fn has_unimplemented_effects(def: &super::CardDef) -> bool {
     use super::Effect;
 
-    if let Some(ref eff) = def.spell_effect {
-        if matches!(eff, Effect::Unimplemented(_)) {
-            return true;
+    fn unsupported(effect: &Effect) -> bool {
+        match effect {
+            Effect::Unimplemented(_) => true,
+            Effect::Multiple(parts) | Effect::Modal { choices: parts, .. } => {
+                parts.iter().any(unsupported)
+            }
+            Effect::Conditional { if_true, if_false, .. } => {
+                unsupported(if_true) || if_false.as_deref().is_some_and(unsupported)
+            }
+            Effect::ForEach { effect, .. } => unsupported(effect),
+            _ => false,
         }
     }
-    for ability in &def.activated_abilities {
-        if matches!(&ability.effect, Effect::Unimplemented(_)) {
-            return true;
-        }
+
+    def.spell_effect.iter()
+        .chain(def.activated_abilities.iter().map(|a| &a.effect))
+        .chain(def.triggered_abilities.iter().map(|a| &a.effect))
+        .chain(def.loyalty_abilities.iter().map(|a| &a.effect))
+        .any(unsupported)
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::card::{sample, Effect};
+
+    #[test]
+    fn missing_definition_counts_against_legacy_coverage() {
+        let db = sample::build_sample_db();
+        let result = analyze_deck_coverage(&["Forest", "Absent from this database"], &db);
+        assert_eq!(result.unknown, 1);
+        assert_eq!(result.coverage_pct(), 50.0);
     }
-    for ability in &def.triggered_abilities {
-        if matches!(&ability.effect, Effect::Unimplemented(_)) {
-            return true;
-        }
+
+    #[test]
+    fn nested_unsupported_mode_is_partial() {
+        let db = sample::build_sample_db();
+        let mut def = db.get(ids::LIGHTNING_BOLT).unwrap().clone();
+        def.spell_effect = Some(Effect::Multiple(vec![Effect::Modal {
+            choose_count: 1,
+            choices: vec![Effect::Unimplemented("fixture".into())],
+        }]));
+        assert!(has_unimplemented_effects(&def));
     }
-    false
 }

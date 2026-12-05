@@ -26,6 +26,7 @@ pub enum Instruction {
     ChooseColor {
         then: ColorOperation,
     },
+    GainLife(u32),
 }
 
 // The continuation operand is bound to the validated answer by its variant.
@@ -115,6 +116,11 @@ pub enum Error {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Execution {
+    // Strict certification belongs to the live session, never to an imported save.
+    #[serde(skip)]
+    pub(super) strict: bool,
+    #[serde(skip)]
+    pub(crate) rejected_stack_entry: Option<u64>,
     revision: u32,
     program: u32,
     chooser: PlayerIndex,
@@ -123,6 +129,10 @@ pub struct Execution {
 }
 
 impl Execution {
+    pub(crate) fn certified() -> Self {
+        Self { strict: true, ..Self::default() }
+    }
+
     /// Verify that a serialized continuation is a reachable decision point in this program.
     pub(crate) fn matches_program(&self, program: &Program) -> bool {
         fn search(
@@ -194,6 +204,7 @@ impl Execution {
                 *nodes += 1;
                 *nodes <= 256
                     && match op {
+                        Instruction::GainLife(amount) => *amount == 3,
                         Instruction::Sequence(body) => valid(body, depth + 1, nodes),
                         Instruction::ChooseMode(modes) => {
                             (1..=32).contains(&modes.len())
@@ -317,6 +328,7 @@ impl Execution {
                     };
                     self.remaining.extend(body.into_iter().rev());
                 }
+                Instruction::GainLife(amount) => super::gain_life(game, self.chooser, amount),
                 Instruction::Draw => super::draw_cards(game, self.chooser, 1),
                 Instruction::Create(artifact) => {
                     let token = match artifact {

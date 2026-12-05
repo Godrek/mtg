@@ -91,15 +91,7 @@ pub(super) fn resolve_effect(
             }
         }
 
-        Effect::GainLife { amount } => {
-            let old_life = state.players[controller].life;
-            state.players[controller].life += *amount as i32;
-            state.emit_event(GameEvent::LifeChanged {
-                player: controller,
-                old: old_life,
-                new: state.players[controller].life,
-            });
-        }
+        Effect::GainLife { amount } => super::gain_life(state, controller, *amount),
 
         Effect::LoseLife { amount, .. } => {
             for target in targets {
