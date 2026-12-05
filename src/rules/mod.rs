@@ -146,7 +146,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
             // Only controlled, untapped sources with legal tap timing can produce mana.
             if !state.battlefield.contains(&obj_id) { return; }
             let Some(inst) = state.objects.get(&obj_id) else { return; };
-            if inst.controller != player || inst.tapped { return; }
+            if state.permanent_controller(obj_id) != player || inst.tapped { return; }
             if inst.summoning_sick && state.is_creature(obj_id)
                 && !state.has_keyword(obj_id, KeywordAbility::Haste) { return; }
 
@@ -156,9 +156,9 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                 let inst = &state.objects[&obj_id];
                 let Some(def) = db.get(inst.card_def_id) else { return; };
                 (
-                    def.mana_abilities.get(idx).cloned(),
+                    state.effective_mana_abilities(obj_id).into_iter().find(|(i, _)| *i == idx).map(|(_, ability)| ability),
                     !def.card_types.contains(&CardType::Land),
-                    def.subtypes.iter().any(|s| s.0 == "Swamp"),
+                    state.has_subtype(obj_id, "Swamp"),
                 )
             };
 

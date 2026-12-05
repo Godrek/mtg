@@ -8,13 +8,13 @@ use crate::card::{
     TriggerCondition, TriggeredAbility,
 };
 use crate::layers::StaticAbility;
-use crate::mana::{Color, ManaCost};
+use crate::mana::{ManaCost, BASIC_MANA};
 use crate::rules::{decision::Program, lower_decision_program};
 use serde::Serialize;
 use shared::{parse_type_line, split_type_line, type_word};
 use text::{compile_text, Text};
 
-pub const COMPILER_VERSION: &str = "2";
+pub const COMPILER_VERSION: &str = "3";
 pub const PROFILE: &str = "commander-goldfish-v2-r3";
 const MAX_FIELD_BYTES: usize = 16_384;
 
@@ -211,13 +211,7 @@ pub fn compile_face(face: OracleFace<'_>) -> CompileResult {
     }
 }
 
-const BASIC_MANA: [(&str, Color); 5] = [
-    ("Plains", Color::White),
-    ("Island", Color::Blue),
-    ("Swamp", Color::Black),
-    ("Mountain", Color::Red),
-    ("Forest", Color::Green),
-];
+
 
 struct Compiler<'a> {
     face: OracleFace<'a>,

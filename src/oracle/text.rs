@@ -245,8 +245,31 @@ fn is_self_tapped(text: Text<'_>, name: &str, types: &[CardType]) -> bool {
     })
 }
 
+fn basic_land_grant(text: Text<'_>) -> Option<StaticAbility> {
+    let (controller_only, body) = if let Some(body) = text.strip_prefix("Lands you control are ") {
+        (true, body)
+    } else {
+        (false, text.strip_prefix("Each land is ")?)
+    };
+    let colors = if controller_only && body.is("every basic land type in addition to their other types") {
+        Color::ALL.to_vec()
+    } else {
+        let (kind, ending) = body.split(" in addition to ")?;
+        if !ending.is(if controller_only { "their other land types" } else { "its other land types" }) {
+            return None;
+        }
+        let (_, color) = crate::mana::BASIC_MANA.into_iter().find(|(name, _)| {
+            kind.strip_prefix("a ").or_else(|| kind.strip_prefix("an ")).is_some_and(|ty| ty.is(name))
+        })?;
+        vec![color]
+    };
+    Some(StaticAbility::AddBasicLandTypes { controller_only, colors })
+}
+
 fn compile_single_ability(compiler: &mut Compiler<'_>, text: Text<'_>) {
-    if text.is("{T}: Add one mana of any color in your commander's color identity") {
+    if let Some(grant) = basic_land_grant(text) {
+        compiler.oracle_ability(text, Ability::Static(grant));
+    } else if text.is("{T}: Add one mana of any color in your commander's color identity") {
         for choice in Color::ALL.into_iter().map(Some).chain([None]) {
             compiler.oracle_ability(
                 text,

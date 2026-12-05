@@ -195,6 +195,8 @@ pub enum Layer {
 pub struct ComputedCharacteristics {
     pub card_types: Vec<CardType>,
     pub subtypes: Vec<Subtype>,
+    /// Printed indices remain stable. Intrinsic outputs occupy reserved color slots.
+    pub mana_abilities: Vec<(usize, crate::card::ManaAbility)>,
     pub colors: Vec<Color>,
     pub keywords: Vec<KeywordAbility>,
     pub power: i32,
@@ -245,6 +247,7 @@ pub fn compute_characteristics_with_ctx(
 
     // Start from base characteristics (the printed card)
     let mut card_types = def.card_types.clone();
+    let mut base_mana = &def.mana_abilities;
     let mut subtypes = def.subtypes.clone();
     let mut colors = def.color_identity();
     let mut keywords = def.keywords.clone();
@@ -285,6 +288,7 @@ pub fn compute_characteristics_with_ctx(
             LayerModification::CopyOf(copy_id) => {
                 if let Some(copy_def) = card_db.get(*copy_id) {
                     card_types = copy_def.card_types.clone();
+                    base_mana = &copy_def.mana_abilities;
                     subtypes = copy_def.subtypes.clone();
                     colors = copy_def.color_identity();
                     keywords = copy_def.keywords.clone();
@@ -391,7 +395,47 @@ pub fn compute_characteristics_with_ctx(
     power += inst.temp_power_mod;
     toughness += inst.temp_toughness_mod;
 
+    use crate::card::ManaAbility;
+    use crate::mana::BASIC_MANA;
+    let mut mana_abilities = Vec::new();
+    if !abilities_removed {
+        mana_abilities.extend(base_mana.iter().cloned().enumerate());
+    }
+    if battlefield.contains(&obj_id) && card_types.contains(&CardType::Land) {
+        // Read live static sources. A source changing zone or controller cannot
+        // leave a captured controller or an earlier generation's grant behind.
+        let mut grants = [false; 5];
+        for source in battlefield {
+            let source_inst = &objects[source];
+            let Some(source_def) = card_db.get(source_inst.card_def_id) else { continue };
+            for ability in &source_def.static_abilities {
+                let (controller_only, colors): (bool, &[Color]) = match ability {
+                    StaticAbility::AddBasicLandTypes { controller_only, colors } => (*controller_only, colors),
+                    StaticAbility::LandsAreAllBasicTypes => (true, &Color::ALL),
+                    StaticAbility::AllLandsAreForests => (false, &[Color::Green]),
+                    _ => continue,
+                };
+                if controller_only && effective_controller(*source, effects, objects, battlefield, card_db) != controller {
+                    continue;
+                }
+                for color in colors {
+                    grants[*color as usize] = true;
+                }
+            }
+        }
+        for (slot, (name, color)) in BASIC_MANA.into_iter().enumerate() {
+            let printed_or_layered = subtypes.iter().any(|s| s.0 == name);
+            if grants[slot] && !printed_or_layered {
+                subtypes.push(Subtype(name.into()));
+            }
+            let output = ManaAbility::TapForColor(color);
+            if !abilities_removed && (grants[slot] || printed_or_layered) && !base_mana.contains(&output) {
+                mana_abilities.push((base_mana.len() + slot, output));
+            }
+        }
+    }
     Some(ComputedCharacteristics {
+        mana_abilities,
         card_types,
         subtypes,
         colors,
@@ -401,6 +445,19 @@ pub fn compute_characteristics_with_ctx(
         controller,
         abilities_removed,
     })
+}
+
+/// Layer-two controller used by later-layer scopes and resource actions.
+pub(crate) fn effective_controller(
+    id: ObjectId, effects: &[ContinuousEffect],
+    objects: &std::collections::HashMap<ObjectId, crate::card::CardInstance>,
+    battlefield: &std::collections::HashSet<ObjectId>, db: &crate::game::CardDatabase,
+) -> PlayerIndex {
+    let inst = &objects[&id];
+    effects.iter().filter_map(|effect| {
+        let LayerModification::ChangeController(player) = effect.modification else { return None };
+        effect_applies_to(effect, id, inst, objects, battlefield, db).then_some((effect.timestamp, player))
+    }).max_by_key(|(timestamp, _)| *timestamp).map_or(inst.controller, |(_, player)| player)
 }
 
 /// Check if a continuous effect applies to a specific object.
@@ -577,6 +634,8 @@ pub enum StaticAbility {
     /// You may play lands from exile that were exiled by this source. (Six)
     /// Checked directly in legal_actions.
     PlayLandsFromExileBySource,
+    /// Add basic land subtypes, retaining the land's other characteristics.
+    AddBasicLandTypes { controller_only: bool, colors: Vec<Color> },
 }
 
 impl StaticAbility {
@@ -656,7 +715,9 @@ impl StaticAbility {
             // These are checked directly in game logic, not via continuous effects:
             StaticAbility::ExtraLandDrops { .. } => vec![],
             StaticAbility::PlayLandsFromGraveyard => vec![],
-            StaticAbility::LandsAreAllBasicTypes => vec![],
+            // These layer-four grants are evaluated from live battlefield sources
+            // in compute_characteristics, including when restoring older snapshots.
+            StaticAbility::AddBasicLandTypes { .. } | StaticAbility::LandsAreAllBasicTypes => vec![],
             StaticAbility::AllLandsAreForests => vec![],
             StaticAbility::EnsnaringBridge => vec![],
             // These are checked directly in specific game logic:

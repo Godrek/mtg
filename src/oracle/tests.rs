@@ -256,3 +256,104 @@ fn diagnoses_clauses_in_an_unsupported_activated_ability() {
         [Capability::Activation, Capability::Targeting]
     );
 }
+
+#[test]
+fn additive_land_types_follow_live_sources_and_preserve_action_ids() {
+    use crate::action::legal_actions;
+    use crate::mana::ManaCost;
+    use ZoneType::{Battlefield, Graveyard, Hand};
+
+    let mut db = CardDatabase::new();
+    for (id, name, type_line, oracle_text) in [
+        (
+            1,
+            "Grove",
+            "Land",
+            "Each land is a Forest in addition to its other land types.",
+        ),
+        (
+            2,
+            "Canopy",
+            "Enchantment",
+            "Lands you control are every basic land type in addition to their other types.",
+        ),
+        (3, "Gateway", "Land — Gate", "{T}: Add {C}."),
+        (4, "Empty", "Land", ""),
+    ] {
+        db.insert(
+            compile(OracleFace {
+                name,
+                type_line,
+                oracle_text,
+                mana_cost: (type_line == "Enchantment").then_some("{G}"),
+                ..Default::default()
+            })
+            .to_card_def(id),
+        );
+    }
+    let mut game = GameState::new(2);
+    game.card_db = Some(Arc::new(db));
+    game.rules_v2 = Some(Default::default());
+    game.phase = Phase::PreCombatMain;
+    let land = game.create_card_in_zone(3, 0, Battlefield);
+    let opposing = game.create_card_in_zone(4, 1, Battlefield);
+    let tap = |index| Action::ActivateManaAbility {
+        object_id: land,
+        ability_index: index,
+    };
+    let green = tap(5); // one printed slot, followed by fixed WUBRG slots
+    let blue = tap(2);
+    assert_eq!(
+        game.effective_mana_abilities(land),
+        [(0, ManaAbility::TapForColorless)]
+    );
+    let grove = game.create_card_in_zone(1, 1, Battlefield);
+    assert!(legal_actions(&game).contains(&green));
+    assert!(game.has_subtype(opposing, "Forest"));
+    let canopy = game.create_card_in_zone(2, 0, Battlefield);
+    assert!(game.has_subtype(land, "Gate"));
+    assert!(game.has_subtype(land, "Island"));
+    assert!(!game.has_subtype(opposing, "Island"));
+    for color in Color::ALL {
+        assert_eq!(
+            game.effective_mana_abilities(land)
+                .iter()
+                .filter(|(_, a)| *a == ManaAbility::TapForColor(color))
+                .count(),
+            1
+        );
+    }
+    let fresh = game.create_card_in_zone(4, 0, Hand);
+    assert!(!game.has_subtype(fresh, "Forest"));
+    rules::apply_action(&mut game, &Action::PlayLand { object_id: fresh });
+    assert_eq!(game.effective_mana_abilities(fresh).len(), 5);
+    let snapshot = game.snapshot();
+    game.set_permanent_controller(canopy, 1);
+    assert!(!game.has_subtype(land, "Island"));
+    assert!(game.has_subtype(opposing, "Island"));
+    assert!(!legal_actions(&game).contains(&blue));
+    assert!(legal_actions(&game).contains(&green));
+    rules::apply_action(&mut game, &blue);
+    assert!(!game.objects[&land].tapped);
+    game.set_permanent_controller(land, 1);
+    assert!(game.has_subtype(land, "Island"));
+    game.move_object(canopy, Battlefield, Graveyard);
+    assert!(!game.has_subtype(land, "Island"));
+    game.move_object(grove, Battlefield, Graveyard);
+    assert!(game.effective_mana_abilities(opposing).is_empty());
+    game.move_object(grove, Graveyard, Battlefield);
+    assert_eq!(
+        game.effective_mana_abilities(opposing),
+        [(4, ManaAbility::TapForColor(Color::Green))]
+    );
+    game.restore(snapshot);
+    assert!(legal_actions(&game).contains(&blue));
+    assert!(!game.has_subtype(opposing, "Island"));
+    let cost = ManaCost::new(0, 0, 2, 0, 0, 0);
+    assert!(rules::can_auto_pay(&game, 0, &cost, None));
+    assert!(!rules::can_auto_pay(&game, 0, &cost, Some(fresh)));
+    rules::apply_action(&mut game, &blue);
+    assert!(game.objects[&land].tapped);
+    assert_eq!(game.players[0].mana_pool.blue, 1);
+    assert!(game.has_subtype(land, "Gate"));
+}

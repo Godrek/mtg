@@ -87,19 +87,25 @@ pub fn scenarios(
     face_index: usize,
     compiled: Option<&CompiledFace>,
 ) -> Vec<Scenario> {
-    if face_index == 0
-        && matches!(
-            card.oracle_id.as_str(),
-            AZUSA | "0895c9b7-ae7d-4bb3-af17-3b75deb50a25" | "0bc7f093-bef0-4f1a-852c-4b75ebf54838"
-        )
-    {
-        let land_permission = card.oracle_id == AZUSA;
-        let result = compiled.map(|face| strict_resource_scenario(face, land_permission));
+    let scenario = match card.oracle_id.as_str() {
+        AZUSA => Some(ResourceScenario::ExtraLand),
+        "0895c9b7-ae7d-4bb3-af17-3b75deb50a25" | "0bc7f093-bef0-4f1a-852c-4b75ebf54838" => {
+            Some(ResourceScenario::CommanderMana)
+        }
+        "8dd5f5af-d2d8-4356-8617-8381081b930c" => Some(ResourceScenario::GlobalForest),
+        "bdbde5d0-f5e4-44da-b27c-b4ad6f374cc9" | "d90882ae-6572-4214-8d9c-0bdfb75f9be2" => {
+            Some(ResourceScenario::ControllerLandTypes)
+        }
+        _ => None,
+    };
+    if let Some(scenario) = scenario.filter(|_| face_index == 0) {
+        let result = compiled.map(|face| strict_resource_scenario(face, scenario));
         return vec![Scenario {
-            name: if land_permission {
-                "strict_extra_land_limit"
-            } else {
-                "strict_commander_color_choice"
+            name: match scenario {
+                ResourceScenario::ExtraLand => "strict_extra_land_limit",
+                ResourceScenario::CommanderMana => "strict_commander_color_choice",
+                ResourceScenario::GlobalForest => "strict_land_grants_itself_green",
+                ResourceScenario::ControllerLandTypes => "strict_cast_using_derived_blue",
             },
             status: match result {
                 None => "blocked",
@@ -240,10 +246,18 @@ fn apply(game: &mut GameState, action: Action) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceScenario {
+    ExtraLand,
+    CommanderMana,
+    GlobalForest,
+    ControllerLandTypes,
+}
+
 /// Deterministic scenario decks isolate the pinned subject and never count as preset admission.
 fn strict_resource_scenario(
     face: &CompiledFace,
-    land_permission: bool,
+    scenario: ResourceScenario,
 ) -> Result<(), &'static str> {
     use mtg_gto::session::{StrictError, StrictSession};
     let forest = compile_face(OracleFace {
@@ -263,6 +277,7 @@ fn strict_resource_scenario(
     })
     .compiled
     .ok_or("Supporting commander did not compile")?;
+    let land_permission = scenario == ResourceScenario::ExtraLand;
     let mut deck = vec![2; 100];
     deck[0] = 1;
     let mut catalog = std::collections::BTreeMap::from([(1, commander), (2, forest)]);
@@ -297,7 +312,39 @@ fn strict_resource_scenario(
             .copied()
             .find(|id| state.objects[id].card_def_id == subject);
         if let Some(id) = source.filter(|_| main && state.stack.is_empty()) {
-            if !land_permission {
+            if scenario == ResourceScenario::GlobalForest {
+                let tap = Action::ActivateManaAbility {
+                    object_id: id,
+                    ability_index: 4,
+                };
+                session
+                    .apply_action(session.revision(), actor, &tap)
+                    .map_err(|_| "Missing intrinsic Forest ability")?;
+                return (session.state().players[actor].mana_pool.green == 1
+                    && session.state().objects[&id].tapped)
+                    .then_some(())
+                    .ok_or("Global Forest ability produced incorrect mana");
+            }
+            if scenario == ResourceScenario::ControllerLandTypes {
+                if let Some(cast) = actions
+                    .iter()
+                    .find(|a| matches!(a, Action::CastCommander { .. }))
+                {
+                    let before = state.rules_events.len();
+                    session
+                        .apply_action(session.revision(), actor, cast)
+                        .map_err(|_| "Derived blue payment failed")?;
+                    let after = session.state();
+                    let paid = after.rules_events[before..]
+                        .iter()
+                        .filter(|e| e.kind == mtg_gto::events::RulesEventKind::TappedForMana)
+                        .count();
+                    return (paid == 2 && after.stack.len() == 1)
+                        .then_some(())
+                        .ok_or("Expected two distinct sources to pay for commander");
+                }
+            }
+            if scenario == ResourceScenario::CommanderMana {
                 let activate = |index| Action::ActivateManaAbility {
                     object_id: id,
                     ability_index: index,
@@ -328,7 +375,7 @@ fn strict_resource_scenario(
                 .then_some(())
                 .ok_or("Incorrect mana output");
             }
-            if state.land_plays_available(0) == 0 {
+            if land_permission && state.land_plays_available(0) == 0 {
                 let hand = &state.players[0].hand;
                 let land = hand.first().ok_or("Missing fourth land for rejection")?;
                 let extra = Action::PlayLand { object_id: *land };

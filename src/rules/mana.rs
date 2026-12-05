@@ -188,11 +188,11 @@ fn source_options(state: &GameState, player: PlayerIndex, excluded: Option<Objec
         if Some(id) == excluded { continue; }
         let inst = &state.objects[&id];
         let Some(def) = db.get(inst.card_def_id) else { continue; };
-        if def.is_creature() && inst.summoning_sick && !state.has_keyword(id, KeywordAbility::Haste) {
+        if inst.summoning_sick && state.is_creature(id) && !state.has_keyword(id, KeywordAbility::Haste) {
             continue;
         }
         let mut outputs = Vec::new();
-        for ability in &def.mana_abilities {
+        for (_, ref ability) in state.effective_mana_abilities(id) {
             let colors: &[Color] = match ability {
                 ManaAbility::TapForCommanderColor(Some(color)) if state.commander_mana_choice(player, Some(*color)) => std::slice::from_ref(color),
                 ManaAbility::TapForCommanderColor(_) => &[],
@@ -217,7 +217,7 @@ fn source_options(state: &GameState, player: PlayerIndex, excluded: Option<Objec
         }
         for output in &mut outputs {
             if !def.is_land() { output.colorless += nonland_bonus; }
-            if def.subtypes.iter().any(|s| s.0 == "Swamp") { output.black += swamp_bonus; }
+            if swamp_bonus > 0 && state.has_subtype(id, "Swamp") { output.black += swamp_bonus; }
         }
         outputs.retain(|p|p.total()>0);
         let mut distinct = Vec::new();

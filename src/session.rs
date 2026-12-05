@@ -533,8 +533,8 @@ pub fn format_action_short(state: &GameState, action: &Action, db: &CardDatabase
         Action::ActivateManaAbility { object_id, ability_index } => {
             let db = state.card_db();
             let name = card_name(state, *object_id, db);
-            let inst = &state.objects[object_id];
-            match db.get(inst.card_def_id).and_then(|d| d.mana_abilities.get(*ability_index)) {
+            match state.effective_mana_abilities(*object_id).into_iter()
+                .find(|(index, _)| index == ability_index).map(|(_, ability)| ability) {
                 Some(crate::card::ManaAbility::TapSacrificeForColor(color)) => {
                     format!("Tap and sacrifice {name} for {{{color}}}")
                 }

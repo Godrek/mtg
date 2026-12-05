@@ -1048,7 +1048,10 @@ impl GameState {
         match zone {
             ZoneType::Library => self.players[owner].library.push(obj_id),
             ZoneType::Hand => self.players[owner].hand.push(obj_id),
-            ZoneType::Battlefield => self.battlefield.push(obj_id),
+            ZoneType::Battlefield => {
+                self.battlefield.push(obj_id);
+                self.invalidate_characteristics_cache();
+            }
             ZoneType::Graveyard => self.players[owner].graveyard.push(obj_id),
             ZoneType::Exile => self.players[owner].exile.push(obj_id),
             ZoneType::Stack => {} // handled separately
@@ -1192,12 +1195,26 @@ impl GameState {
         }
     }
 
+    pub fn set_permanent_controller(&mut self, id: ObjectId, controller: PlayerIndex) {
+        if let Some(inst) = self.objects.get_mut(&id) {
+            inst.controller = controller;
+            self.invalidate_characteristics_cache();
+        }
+    }
+
+    pub fn permanent_controller(&self, id: ObjectId) -> PlayerIndex {
+        if self.continuous_effects.iter().any(|effect| matches!(effect.modification, crate::layers::LayerModification::ChangeController(_))) {
+            if let Some(chars) = self.get_characteristics(id) { return chars.controller; }
+        }
+        self.objects[&id].controller
+    }
+
     /// Get all permanent ObjectIds on the battlefield controlled by a given player.
     pub fn permanents_controlled_by(&self, player: PlayerIndex) -> Vec<ObjectId> {
         self.battlefield
             .iter()
             .copied()
-            .filter(|&id| self.objects[&id].controller == player)
+            .filter(|&id| self.permanent_controller(id) == player)
             .collect()
     }
 
@@ -1240,19 +1257,14 @@ impl GameState {
     /// Get all untapped permanents with mana abilities controlled by a player
     /// (lands, mana rocks, mana dorks, etc.).
     pub fn untapped_mana_sources(&self, player: PlayerIndex) -> Vec<ObjectId> {
-        let db = self.card_db();
-        self.battlefield
-            .iter()
-            .copied()
-            .filter(|&id| {
-                let inst = &self.objects[&id];
-                inst.controller == player
-                    && !inst.tapped
-                    && db
-                        .get(inst.card_def_id)
-                        .map_or(false, |d| !d.mana_abilities.is_empty())
-            })
-            .collect()
+        self.battlefield.iter().copied().filter(|id| {
+            let inst = &self.objects[id];
+            self.permanent_controller(*id) == player && !inst.tapped && !self.effective_mana_abilities(*id).is_empty()
+        }).collect()
+    }
+
+    pub fn effective_mana_abilities(&self, id: ObjectId) -> Vec<(usize, crate::card::ManaAbility)> {
+        self.get_characteristics(id).map(|c| c.mana_abilities).unwrap_or_default()
     }
 
     /// The opponent of the given player (backward-compatible 2-player convenience).
@@ -1523,15 +1535,11 @@ impl GameState {
     /// Check if a permanent has a given creature subtype, respecting Changeling.
     /// Changelings have every creature type.
     pub fn has_subtype(&self, obj_id: ObjectId, subtype: &str) -> bool {
-        if self.has_keyword(obj_id, crate::card::KeywordAbility::Changeling) {
-            return true;
-        }
-        let db = self.card_db();
-        self.objects.get(&obj_id).and_then(|inst| {
-            db.get(inst.card_def_id).map(|def| {
-                def.subtypes.iter().any(|s| s.0 == subtype)
-            })
-        }).unwrap_or(false)
+        self.get_characteristics(obj_id).is_some_and(|c| {
+            c.subtypes.iter().any(|s| s.0 == subtype)
+                || (c.keywords.contains(&crate::card::KeywordAbility::Changeling)
+                    && !crate::mana::BASIC_MANA.iter().any(|(name, _)| *name == subtype))
+        })
     }
 
     /// Apply damage with replacement effects (CR 614).

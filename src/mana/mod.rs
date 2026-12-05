@@ -12,6 +12,14 @@ pub enum Color {
     Green,
 }
 
+pub const BASIC_MANA: [(&str, Color); 5] = [
+    ("Plains", Color::White),
+    ("Island", Color::Blue),
+    ("Swamp", Color::Black),
+    ("Mountain", Color::Red),
+    ("Forest", Color::Green),
+];
+
 impl Color {
     pub const ALL: [Color; 5] = [
         Color::White,

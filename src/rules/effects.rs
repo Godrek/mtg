@@ -667,8 +667,8 @@ pub(super) fn resolve_effect(
         Effect::GainControlUntilEOT { .. } => {
             for target in targets {
                 if let Target::Object(id) = target {
+                    state.set_permanent_controller(*id, controller);
                     if let Some(inst) = state.objects.get_mut(id) {
-                        inst.controller = controller;
                         // Grant haste so the creature can attack/tap this turn
                         if !inst.temp_keywords.contains(&KeywordAbility::Haste) {
                             inst.temp_keywords.push(KeywordAbility::Haste);

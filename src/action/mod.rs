@@ -681,9 +681,9 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                 }
 
                 // Mana abilities (tap abilities that don't use the stack)
-                if !inst.tapped && !def.mana_abilities.is_empty()
+                if !inst.tapped
                     && (!inst.summoning_sick || !state.is_creature(obj_id) || state.has_keyword(obj_id, KeywordAbility::Haste)) {
-                    for (i, ma) in def.mana_abilities.iter().enumerate() {
+                    for (i, ref ma) in state.effective_mana_abilities(obj_id) {
                         if let ManaAbility::TapForCommanderColor(choice) = ma {
                             if !state.commander_mana_choice(player, *choice) { continue; }
                         }

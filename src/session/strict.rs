@@ -199,7 +199,7 @@ fn supported_definition(def: &CardDef) -> bool {
         && def
             .static_abilities
             .iter()
-            .all(|a| matches!(a, StaticAbility::ExtraLandDrops { .. }))
+            .all(|a| matches!(a, StaticAbility::ExtraLandDrops { .. } | StaticAbility::AddBasicLandTypes { .. }))
         && def.keywords.iter().all(|keyword| {
             matches!(
                 keyword,
