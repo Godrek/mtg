@@ -669,6 +669,20 @@ fn tap_mana_source(state: &mut GameState, player: PlayerIndex, source: ObjectId)
 }
 
 fn enter_land(state: &mut GameState, player: PlayerIndex, id: ObjectId, from: ZoneType, played: bool) {
+    if state.rules_v2.as_ref().is_some_and(|exec| exec.strict) {
+        let source = movement::ZoneRef { id, generation: state.objects[&id].zone_change_count, zone: from };
+        let result = if played {
+            movement::play_land(state, player, source)
+        } else {
+            movement::transition(state, player, source, movement::Destination::Battlefield {
+                controller: player, tapped: false,
+            })
+        };
+        if let Err(reason) = result {
+            state.rules_v2.as_mut().unwrap().rejected_move = Some(reason);
+        }
+        return;
+    }
     state.move_object(id, from, ZoneType::Battlefield);
     state.objects.get_mut(&id).unwrap().controller = player;
     state.apply_etb_replacements(id);

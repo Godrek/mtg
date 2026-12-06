@@ -161,7 +161,8 @@ pub enum StackSource {
     },
     TargetedActivation {
         source: crate::rules::targeting::BattlefieldRef,
-        target: crate::rules::targeting::BattlefieldRef,
+        #[serde(deserialize_with = "crate::rules::targeting::deserialize_activation_target")]
+        target: crate::rules::movement::ZoneRef,
         operation: crate::rules::targeting::TargetedOperation,
     },
 }
@@ -188,6 +189,9 @@ pub struct PlayerState {
     /// this debt prevents a removed and re-added permission from granting a new play.
     #[serde(default)]
     pub land_plays_deficit: u32,
+    /// Current-turn permissions already included in the cached allowance.
+    #[serde(default)]
+    pub land_plays_temporary_bonus: u32,
     pub has_drawn_for_turn: bool,
     pub has_lost: bool,
     pub has_won: bool,
@@ -252,6 +256,7 @@ impl PlayerState {
             land_plays_remaining: 1,
             land_plays_static_bonus: Some(0),
             land_plays_deficit: 0,
+            land_plays_temporary_bonus: 0,
             has_drawn_for_turn: false,
             has_lost: false,
             has_won: false,
@@ -928,6 +933,7 @@ impl GameState {
     /// Reset the active player's allowance when their new turn begins.
     pub fn reset_land_plays(&mut self, player: PlayerIndex) {
         let bonus = self.static_land_play_bonus(player);
+        self.players[player].land_plays_temporary_bonus = 0;
         self.set_land_play_balance(player, bonus, 1 + i64::from(bonus));
     }
 
@@ -944,7 +950,21 @@ impl GameState {
     pub fn grant_land_play(&mut self, player: PlayerIndex) {
         let bonus = self.static_land_play_bonus(player);
         let balance = self.land_play_balance_with_bonus(player, bonus);
+        let temporary = &mut self.players[player].land_plays_temporary_bonus;
+        *temporary = temporary.saturating_add(1);
         self.set_land_play_balance(player, bonus, balance + 1);
+    }
+
+    /// End this-turn permissions while keeping track of all plays already spent.
+    pub(crate) fn expire_temporary_land_plays(&mut self) {
+        for player in 0..self.players.len() {
+            let temporary = std::mem::take(&mut self.players[player].land_plays_temporary_bonus);
+            if temporary != 0 {
+                let bonus = self.static_land_play_bonus(player);
+                let balance = self.land_play_balance_with_bonus(player, bonus);
+                self.set_land_play_balance(player, bonus, balance - i64::from(temporary));
+            }
+        }
     }
 
     /// Create a lightweight snapshot of the current game state for later restore.

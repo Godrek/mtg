@@ -306,6 +306,8 @@ pub enum Effect {
     /// Return target card from graveyard to battlefield (e.g., Reanimate, Animate Dead).
     ReturnFromGraveyardToBattlefield {
         target: TargetSpec,
+        #[serde(default)]
+        tapped: bool,
     },
     /// Return target card from graveyard to hand (e.g., Regrowth, Eternal Witness).
     ReturnFromGraveyardToHand {
@@ -647,6 +649,8 @@ pub enum TargetSpec {
     CardInHand,
     /// A card in exile that was exiled by the source permanent.
     CardInExileBySource,
+    /// A creature card in the activating player's graveyard.
+    CreatureCardInOwnGraveyard,
 }
 
 /// Token creature definition.

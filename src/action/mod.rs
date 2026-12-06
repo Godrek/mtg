@@ -651,7 +651,7 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                                 actions.push(Action::ActivateAbility { object_id: obj_id, ability_index: i, targets: vec![] });
                                 continue;
                             }
-                            for &id in &state.battlefield {
+                            for &id in op.target_candidates(state, player) {
                                 if op.legal_target(state, player, id) {
                                     actions.push(Action::ActivateAbility { object_id: obj_id, ability_index: i, targets: vec![Target::Object(id)] });
                                 }
@@ -897,9 +897,8 @@ fn enumerate_targets_for_spell(
                     targets.push(Target::Object(id));
                 }
             }
-            TargetSpec::CardInExileBySource => {
-                // Targets are enumerated at activation time with source context,
-                // not here. See legal_actions for ActivateAbility handling.
+            TargetSpec::CardInExileBySource | TargetSpec::CreatureCardInOwnGraveyard => {
+                // These selectors are supported by the activation path.
             }
             TargetSpec::AnyPermanent => {
                 for &id in &state.battlefield {

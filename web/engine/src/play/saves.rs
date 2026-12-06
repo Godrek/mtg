@@ -1,7 +1,7 @@
 //! Versioned browser-local snapshots. Keep the JSON opaque to JavaScript so
 //! 64-bit card IDs (including generated tokens) are never rounded.
 use super::WebSession;
-use mtg_gto::{card::{sample, CardDef}, game::{GameState, GameFormat, Phase, StackSource}, session::App};
+use mtg_gto::{card::{sample, CardDef, ZoneType}, game::{GameState, GameFormat, Phase, StackSource}, session::App};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::Arc};
 use wasm_bindgen::prelude::*;
@@ -120,13 +120,20 @@ fn valid_rules_records(state: &GameState) -> bool {
     if state.rules_order_return.is_some_and(|p| p >= players)
         || state.rules_events.iter().enumerate().any(|(index, event)| {
             if let mtg_gto::events::RulesEventKind::ZoneTransition { before, after } = event.kind {
-                if before.object.id != event.object || after.object.id != event.object
+                let valid_destination = match (event.from, event.to) {
+                    (ZoneType::Battlefield, ZoneType::Hand) => {
+                        after.controller == after.owner && !after.tapped && before.token == after.token
+                    }
+                    (ZoneType::Graveyard | ZoneType::Hand | ZoneType::Library | ZoneType::Stack, ZoneType::Battlefield) => {
+                        after.controller < players && !before.token && !after.token
+                    }
+                    _ => false,
+                };
+                if !valid_destination || before.object.id != event.object || after.object.id != event.object
                     || before.object.generation.checked_add(1) != Some(after.object.generation)
                     || after.object.generation != event.generation || before.object.zone != event.from
                     || after.object.zone != event.to || before.controller >= players || before.owner >= players
-                    || after.owner != before.owner || after.controller != after.owner || before.token != after.token
-                    || event.from != mtg_gto::card::ZoneType::Battlefield || event.to != mtg_gto::card::ZoneType::Hand
-                    || after.tapped { return true; }
+                    || after.owner != before.owner { return true; }
             }
             event.id != index as u64 + 1 || event.actor >= players
                 || event.batch == 0 || event.batch > event.id || event.object >= state.next_object_id
@@ -174,7 +181,10 @@ fn valid_rules_records(state: &GameState) -> bool {
                     op => def.activated_abilities.iter().any(|a| TargetedOperation::from_effect(&a.effect) == Some(op)),
                 };
                 captured.is_none() && source.id < state.next_object_id && target.id < state.next_object_id
-                    && (if operation == TargetedOperation::ReturnSource { entry.targets.is_empty() && source == target } else { entry.targets == [mtg_gto::game::Target::Object(target.id)] })
+                    && target.zone == operation.target_zone()
+                    && (if operation == TargetedOperation::ReturnSource {
+                        entry.targets.is_empty() && source.id == target.id && source.generation == target.generation
+                    } else { entry.targets == [mtg_gto::game::Target::Object(target.id)] })
                     && state.objects.get(&target.id).is_none_or(|o| o.zone_change_count >= target.generation)
                     && state.objects.get(&source.id).map_or_else(
                         || state.card_db().cards.values().any(provides),
@@ -210,7 +220,7 @@ impl WebSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mtg_gto::card::{CardType, ZoneType};
+    use mtg_gto::card::CardType;
     #[test]
     fn save_restores_state_and_generated_card_exactly() {
         let mut game=WebSession::new("brimaz").unwrap();

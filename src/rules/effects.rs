@@ -525,13 +525,14 @@ pub(super) fn resolve_effect(
 
         // --- Zone manipulation effects ---
 
-        Effect::ReturnFromGraveyardToBattlefield { .. } => {
+        Effect::ReturnFromGraveyardToBattlefield { tapped, .. } => {
             for target in targets {
                 if let Target::Object(id) = target {
                     if state.players.iter().any(|p| p.graveyard.contains(id)) {
                         state.move_object(*id, ZoneType::Graveyard, ZoneType::Battlefield);
                         if let Some(inst) = state.objects.get_mut(id) {
                             inst.controller = controller;
+                            inst.tapped |= *tapped;
                         }
                         state.refresh_continuous_effects();
                         let _ = super::triggers::fire_triggers(state, TriggerCondition::EntersBattlefield, Some(*id));

@@ -1,9 +1,9 @@
-//! Single-target battlefield activations. The stack carries the chosen object's
+//! Single-target activations. The stack carries the chosen object's zone and
 //! incarnation and the original controller through the response window.
 use super::movement::{self, Destination, ZoneRef};
 use crate::card::{Effect, KeywordAbility, ObjectId, TargetSpec, ZoneType};
 use crate::game::{GameState, PlayerIndex, StackEntry, StackSource, Target};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BattlefieldRef {
@@ -32,6 +32,35 @@ impl BattlefieldRef {
     }
 }
 
+pub(crate) fn deserialize_activation_target<'de, D>(deserializer: D) -> Result<ZoneRef, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    fn battlefield() -> ZoneType {
+        ZoneType::Battlefield
+    }
+
+    // Earlier snapshots stored only the ID and generation for battlefield targets.
+    #[derive(Deserialize)]
+    struct SavedTarget {
+        id: ObjectId,
+        generation: u32,
+        #[serde(default = "battlefield")]
+        zone: ZoneType,
+    }
+
+    let SavedTarget {
+        id,
+        generation,
+        zone,
+    } = SavedTarget::deserialize(deserializer)?;
+    Ok(ZoneRef {
+        id,
+        generation,
+        zone,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetedOperation {
     AttachEquipment,
@@ -39,6 +68,7 @@ pub enum TargetedOperation {
     ReturnSource,
     ReturnCreature,
     ReturnPermanent,
+    ReanimateCreature { tapped: bool },
 }
 
 pub fn can_target_permanent(state: &GameState, id: ObjectId, actor: PlayerIndex) -> bool {
@@ -70,11 +100,41 @@ impl TargetedOperation {
             Effect::UntapTarget {
                 target: TargetSpec::AnyCreature,
             } => Some(Self::UntapCreature),
+            Effect::ReturnFromGraveyardToBattlefield {
+                target: TargetSpec::CreatureCardInOwnGraveyard,
+                tapped,
+            } => Some(Self::ReanimateCreature { tapped: *tapped }),
             _ => None,
         }
     }
 
+    /// Zone the chosen object must occupy when the ability is put on the stack and resolves.
+    pub fn target_zone(self) -> ZoneType {
+        match self {
+            Self::ReanimateCreature { .. } => ZoneType::Graveyard,
+            _ => ZoneType::Battlefield,
+        }
+    }
+
+    pub(crate) fn target_candidates(self, state: &GameState, actor: PlayerIndex) -> &[ObjectId] {
+        match self.target_zone() {
+            ZoneType::Graveyard => &state.players[actor].graveyard,
+            _ => &state.battlefield,
+        }
+    }
+
     pub fn legal_target(self, state: &GameState, actor: PlayerIndex, id: ObjectId) -> bool {
+        if matches!(self, Self::ReanimateCreature { .. }) {
+            return state.players[actor].graveyard.contains(&id)
+                && state.objects.get(&id).is_some_and(|card| {
+                    card.owner == actor
+                        && !card.is_token
+                        && state
+                            .card_db()
+                            .get(card.card_def_id)
+                            .is_some_and(|def| def.is_creature())
+                });
+        }
         can_target_permanent(state, id, actor)
             && self != Self::ReturnSource
             && (self == Self::ReturnPermanent || state.is_creature(id))
@@ -86,7 +146,7 @@ impl TargetedOperation {
         state: &mut GameState,
         actor: PlayerIndex,
         source: BattlefieldRef,
-        target: BattlefieldRef,
+        target: ZoneRef,
     ) {
         let id = state.new_stack_id();
         state.stack.push(StackEntry {
@@ -112,11 +172,11 @@ impl TargetedOperation {
         actor: PlayerIndex,
         source: ObjectId,
         targets: &[Target],
-    ) -> Option<(BattlefieldRef, BattlefieldRef)> {
+    ) -> Option<(BattlefieldRef, ZoneRef)> {
         if self == Self::ReturnSource {
             return (targets.is_empty() && state.battlefield.contains(&source)).then(|| {
                 let source = BattlefieldRef::capture(state, source);
-                (source, source)
+                (source, source.zone_ref())
             });
         }
         let [Target::Object(id)] = targets else {
@@ -125,7 +185,11 @@ impl TargetedOperation {
         self.legal_target(state, actor, *id).then(|| {
             (
                 BattlefieldRef::capture(state, source),
-                BattlefieldRef::capture(state, *id),
+                ZoneRef {
+                    id: *id,
+                    generation: state.objects[id].zone_change_count,
+                    zone: self.target_zone(),
+                },
             )
         })
     }
@@ -135,29 +199,41 @@ impl TargetedOperation {
         state: &mut GameState,
         actor: PlayerIndex,
         source: BattlefieldRef,
-        target: BattlefieldRef,
+        target: ZoneRef,
     ) {
-        if !target.current(state)
-            || (self != Self::ReturnSource && !self.legal_target(state, actor, target.id))
-        {
+        if target.zone != self.target_zone() || !target.current(state) {
             return;
         }
-        match self {
+        let valid_target = match self {
+            Self::ReturnSource => target == source.zone_ref(),
+            _ => self.legal_target(state, actor, target.id),
+        };
+        if !valid_target {
+            return;
+        }
+        let destination = match self {
             Self::AttachEquipment => {
                 if source.current(state) && state.can_equip_creature(source.id, target.id) {
                     state.attach(source.id, target.id);
                 }
+                return;
             }
             Self::ReturnSource | Self::ReturnCreature | Self::ReturnPermanent => {
-                if let Err(reason) =
-                    movement::transition(state, actor, target.zone_ref(), Destination::OwnersHand)
-                {
-                    if let Some(exec) = &mut state.rules_v2 {
-                        exec.rejected_move = Some(reason);
-                    }
-                }
+                Destination::OwnersHand
             }
-            Self::UntapCreature => state.objects.get_mut(&target.id).unwrap().tapped = false,
+            Self::ReanimateCreature { tapped } => Destination::Battlefield {
+                controller: actor,
+                tapped,
+            },
+            Self::UntapCreature => {
+                state.objects.get_mut(&target.id).unwrap().tapped = false;
+                return;
+            }
+        };
+        if let Err(reason) = movement::transition(state, actor, target, destination) {
+            if let Some(exec) = &mut state.rules_v2 {
+                exec.rejected_move = Some(reason);
+            }
         }
     }
 }

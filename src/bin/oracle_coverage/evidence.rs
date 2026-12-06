@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use mtg_gto::{
     action::{legal_actions, Action},
-    card::{sample::ids, CardDef, CardType, Subtype, Supertype, ZoneType},
+    card::{sample::ids, CardDef, CardType, ObjectId, Subtype, Supertype, ZoneType},
     game::{CardDatabase, GameState, Phase, StackSource},
     layers::StaticAbility,
     mana::ManaCost,
@@ -18,6 +18,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 const PROVISIONER: &str = "ab8d5f5c-1976-4f77-8ed2-8d28ee666741";
+const EXPLORE: &str = "b8f566ea-8283-4afa-9ac8-737e26419283";
 const AZUSA: &str = "6c2c8bf3-9bf8-4a86-89d3-3bb36260dc51";
 const AZUSA_FACE_SHA256: &str = "06cce43b5f7807177ea15dda777c2452bc11f8ef33f10e0ff8701c83f195a218";
 
@@ -87,6 +88,12 @@ pub fn scenarios(
     face_index: usize,
     compiled: Option<&CompiledFace>,
 ) -> Vec<Scenario> {
+    if card.oracle_id == EXPLORE && face_index == 0 {
+        return [true, false]
+            .into_iter()
+            .map(|use_extra| resource_evidence(compiled, ResourceScenario::Explore { use_extra }))
+            .collect();
+    }
     let scenario = match card.oracle_id.as_str() {
         "ca204b66-8d0c-431a-8d34-282f7c2d17da" => {
             Some(ResourceScenario::Equipment { shroud: true })
@@ -106,23 +113,7 @@ pub fn scenarios(
         _ => None,
     };
     if let Some(scenario) = scenario.filter(|_| face_index == 0) {
-        let result = compiled.map(|face| strict_resource_scenario(face, scenario));
-        return vec![Scenario {
-            name: match scenario {
-                ResourceScenario::Equipment { .. } => "strict_equip_with_targeted_response",
-                ResourceScenario::ReturnLand => "strict_return_land_to_owner_hand",
-                ResourceScenario::ExtraLand => "strict_extra_land_limit",
-                ResourceScenario::CommanderMana => "strict_commander_color_choice",
-                ResourceScenario::GlobalForest => "strict_land_grants_itself_green",
-                ResourceScenario::ControllerLandTypes => "strict_cast_using_derived_blue",
-            },
-            status: match result {
-                None => "blocked",
-                Some(Err(_)) => "failed",
-                Some(Ok(())) => "passed",
-            },
-            detail: result.and_then(Result::err),
-        }];
+        return vec![resource_evidence(compiled, scenario)];
     }
     if card.oracle_id != PROVISIONER || face_index != 0 {
         return Vec::new();
@@ -155,6 +146,30 @@ pub fn scenarios(
         }
     })
     .collect()
+}
+
+fn resource_evidence(compiled: Option<&CompiledFace>, scenario: ResourceScenario) -> Scenario {
+    let result = compiled.map(|face| strict_resource_scenario(face, scenario));
+    Scenario {
+        name: match scenario {
+            ResourceScenario::Equipment { .. } => "strict_equip_with_targeted_response",
+            ResourceScenario::ReturnLand => "strict_return_land_to_owner_hand",
+            ResourceScenario::ExtraLand => "strict_extra_land_limit",
+            ResourceScenario::CommanderMana => "strict_commander_color_choice",
+            ResourceScenario::GlobalForest => "strict_land_grants_itself_green",
+            ResourceScenario::ControllerLandTypes => "strict_cast_using_derived_blue",
+            ResourceScenario::Explore { use_extra: true } => "strict_explore_extra_land_and_draw",
+            ResourceScenario::Explore { use_extra: false } => {
+                "strict_explore_unused_allowance_expires"
+            }
+        },
+        status: match result {
+            None => "blocked",
+            Some(Err(_)) => "failed",
+            Some(Ok(())) => "passed",
+        },
+        detail: result.and_then(Result::err),
+    }
 }
 
 fn provisioner(
@@ -263,6 +278,7 @@ enum ResourceScenario {
     CommanderMana,
     GlobalForest,
     ControllerLandTypes,
+    Explore { use_extra: bool },
 }
 
 /// Deterministic scenario decks isolate the pinned subject and never count as preset admission.
@@ -323,6 +339,16 @@ fn strict_resource_scenario(
         let actor = state.priority_player;
         let actions = legal_actions(state);
         let main = actor == 0 && state.active_player == 0 && state.phase == Phase::PreCombatMain;
+        if let ResourceScenario::Explore { use_extra } = scenario {
+            if main && state.land_plays_available(0) == 0 {
+                if let Some(Action::CastSpell { object_id, .. }) = actions.iter().find(|action| {
+                    matches!(action, Action::CastSpell { object_id, targets }
+                        if state.objects[object_id].card_def_id == subject && targets.is_empty())
+                }) {
+                    return strict_explore(&mut session, *object_id, use_extra);
+                }
+            }
+        }
         let source = state
             .battlefield
             .iter()
@@ -462,7 +488,9 @@ fn strict_resource_scenario(
             Action::CastCommander { .. } if (main && land_permission) || equipment => 1,
             Action::PlayLand { .. } if equipment && actor == 1 => 2,
             Action::CastSpell { object_id, .. } | Action::PlayLand { object_id }
-                if main && state.objects[object_id].card_def_id == subject =>
+                if main
+                    && !matches!(scenario, ResourceScenario::Explore { .. })
+                    && state.objects[object_id].card_def_id == subject =>
             {
                 1
             }
@@ -489,6 +517,102 @@ fn strict_resource_scenario(
             .map_err(|_| "Scenario command failed")?;
     }
     Err("Strict scenario exceeded action bound")
+}
+
+fn strict_explore(
+    session: &mut mtg_gto::session::StrictSession,
+    spell: ObjectId,
+    use_extra: bool,
+) -> Result<(), &'static str> {
+    use mtg_gto::session::StrictError;
+
+    let state = session.state();
+    let before = &state.players[0];
+    let top = *before
+        .library
+        .first()
+        .ok_or("Explore needs a card to draw")?;
+    let library_size = before.library.len();
+    let hand_size = before.hand.len();
+    let turn = state.turn_number;
+    let opponent_allowance = state.land_plays_available(1);
+    let cast = Action::CastSpell {
+        object_id: spell,
+        targets: vec![],
+    };
+    session
+        .apply_action(session.revision(), 0, &cast)
+        .map_err(|_| "Explore cast failed")?;
+    let state = session.state();
+    if !matches!(state.stack.as_slice(), [entry] if matches!(entry.source, StackSource::Spell(id) if id == spell))
+        || state.land_plays_available(0) != 0
+        || state.players[0].library.len() != library_size
+    {
+        return Err("Explore did not wait on the stack after casting");
+    }
+    session
+        .apply_action(session.revision(), 0, &Action::PassPriority)
+        .map_err(|_| "Explore did not offer a response window")?;
+    let state = session.state();
+    if state.stack.len() != 1
+        || state.land_plays_available(0) != 0
+        || state.players[0].library.len() != library_size
+    {
+        return Err("Explore changed state before the second player passed");
+    }
+    session
+        .apply_action(session.revision(), 1, &Action::PassPriority)
+        .map_err(|_| "Explore failed to resolve")?;
+    let state = session.state();
+    let player = &state.players[0];
+    if !state.stack.is_empty()
+        || !player.graveyard.contains(&spell)
+        || player.library.len() != library_size - 1
+        || player.hand.len() != hand_size
+        || !player.hand.contains(&top)
+        || state.land_plays_available(0) != 1
+        || state.land_plays_available(1) != opponent_allowance
+    {
+        return Err("Explore did not draw one card and grant one land play to its controller");
+    }
+    if use_extra {
+        session
+            .apply_action(session.revision(), 0, &Action::PlayLand { object_id: top })
+            .map_err(|_| "Explore did not allow playing the drawn land")?;
+        let state = session.state();
+        let extra = Action::PlayLand {
+            object_id: *state.players[0].hand.first().ok_or("Missing third land")?,
+        };
+        let revision = session.revision();
+        return (state.battlefield.contains(&top)
+            && state.land_plays_available(0) == 0
+            && session.apply_action(revision, 0, &extra) == Err(StrictError::IllegalAction)
+            && session.revision() == revision)
+            .then_some(())
+            .ok_or("Explore permitted more than one additional land play");
+    }
+
+    for _ in 0..100 {
+        let state = session.state();
+        if state.turn_number != turn {
+            return (state.active_player == 1 && state.land_plays_available(0) == 0)
+                .then_some(())
+                .ok_or("An unused Explore allowance survived into the next turn");
+        }
+        let action = legal_actions(state)
+            .into_iter()
+            .find(|action| match action {
+                Action::DeclareAttackers { attackers } => attackers.is_empty(),
+                Action::DeclareBlockers { blocks } => blocks.is_empty(),
+                Action::Discard { .. } | Action::PassPriority => true,
+                _ => false,
+            })
+            .ok_or("Explore expiry scenario could not advance")?;
+        session
+            .apply_action(session.revision(), state.priority_player, &action)
+            .map_err(|_| "Explore expiry command failed")?;
+    }
+    Err("Explore expiry scenario exceeded action bound")
 }
 
 fn strict_equip(

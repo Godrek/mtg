@@ -184,6 +184,7 @@ pub(super) fn execute_phase_entry(state: &mut GameState) {
 pub(super) fn finalize_cleanup(state: &mut GameState) {
     // Remove end-of-turn continuous effects (layer engine)
     state.cleanup_eot_effects();
+    state.expire_temporary_land_plays();
     // Remove legacy EoT effects on instances
     for &obj_id in &state.battlefield.clone() {
         if let Some(inst) = state.objects.get_mut(&obj_id) {
@@ -204,6 +205,8 @@ pub(super) fn finalize_cleanup(state: &mut GameState) {
 
 /// Move to the next turn.
 fn next_turn(state: &mut GameState) {
+    // A skipped cleanup step must not carry permissions into another turn.
+    state.expire_temporary_land_plays();
     // Clear skip_phases from the ending turn
     state.skip_phases.clear();
 

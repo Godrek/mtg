@@ -152,18 +152,26 @@ pub(super) fn resolve_top_of_stack(state: &mut GameState) {
             // A permanent spell enters through the shared battlefield operation.
             // Every other stack entry must have run an interpreter program above.
             if let StackSource::Spell(id) = entry.source {
-                if let Some(def) = state
-                    .objects
-                    .get(&id)
+                let supported = state.objects.get(&id)
                     .and_then(|object| state.card_db().get(object.card_def_id))
-                    .filter(|def| {
-                        is_permanent_spell(def)
-                            && def.spell_effect.is_none()
-                            && !state.stack_effects.contains_key(&entry.id)
-                    })
-                    .cloned()
-                {
-                    enter_permanent(state, id, &entry.targets, entry.controller, &def);
+                    .is_some_and(|def| is_permanent_spell(def) && def.spell_effect.is_none())
+                    && !state.stack_effects.contains_key(&entry.id);
+                if supported {
+                    let controller = entry.controller;
+                    let source = super::movement::ZoneRef {
+                        id,
+                        generation: state.objects[&id].zone_change_count,
+                        zone: ZoneType::Stack,
+                    };
+                    // The popped entry still identifies the resolving spell until it moves.
+                    state.resolving_entry = Some(entry);
+                    let destination = super::movement::Destination::Battlefield { controller, tapped: false };
+                    let result = super::movement::transition(state, controller, source, destination);
+                    state.resolving_entry = None;
+                    if let Err(reason) = result {
+                        state.rules_v2.as_mut().unwrap().rejected_move = Some(reason);
+                        return;
+                    }
                     finish_resolution(state);
                     return;
                 }
@@ -392,6 +400,8 @@ pub fn lower_decision_program(
                 }
                 Instruction::Create(artifact) => format!("Create a {artifact:?} token"),
                 Instruction::Draw => "Draw a card".into(),
+                Instruction::DrawCards(count) => format!("Draw {count} cards"),
+                Instruction::GrantLandPlay => "You may play an additional land this turn".into(),
                 Instruction::GainLife(amount) => format!("Gain {amount} life"),
                 Instruction::ChooseHandCard {
                     then: CardOperation::Discard,
@@ -454,6 +464,8 @@ pub fn lower_decision_program(
             },
             Effect::GainLife { amount: 3 } => Instruction::GainLife(3),
             Effect::DrawCards { count: 1 } => Instruction::Draw,
+            Effect::DrawCards { count } => Instruction::DrawCards(*count),
+            Effect::ExtraLandDrop => Instruction::GrantLandPlay,
             Effect::DiscardCards {
                 count: 1,
                 target: TargetSpec::Controller,

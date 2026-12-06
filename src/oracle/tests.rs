@@ -113,6 +113,143 @@ fn composes_resolution_conditionals_and_sequences() {
 }
 
 #[test]
+fn compiles_explore_in_oracle_order_and_reuses_fixed_draw() {
+    use crate::card::Effect;
+
+    let text = "You may play an additional land this turn.\nDraw a card.";
+    let explore = compile(OracleFace {
+        name: "Explore",
+        mana_cost: Some("{1}{G}"),
+        ..sorcery(text)
+    });
+    let [compiled] = explore.abilities() else {
+        panic!("Expected one spell ability");
+    };
+    let Ability::Spell { effect, program } = &compiled.ability else {
+        panic!("Expected a spell");
+    };
+    assert_eq!(&text[compiled.span.start..compiled.span.end], text);
+    assert_eq!(
+        effect,
+        &Effect::Multiple(vec![Effect::ExtraLandDrop, Effect::DrawCards { count: 1 }])
+    );
+    assert_eq!(
+        program.body,
+        [Instruction::Sequence(vec![
+            Instruction::GrantLandPlay,
+            Instruction::Draw,
+        ])]
+    );
+
+    let spell = compile(sorcery("Draw two cards, then you draw 7 cards."));
+    let Ability::Spell { program, .. } = &spell.abilities()[0].ability else {
+        panic!("Expected a spell");
+    };
+    assert_eq!(
+        program.body,
+        [Instruction::Sequence(vec![
+            Instruction::DrawCards(2),
+            Instruction::DrawCards(7),
+        ])]
+    );
+}
+
+#[test]
+fn compiles_fixed_cost_graveyard_return_activations() {
+    use crate::card::{Effect, TargetSpec};
+    use crate::mana::ManaCost;
+
+    for (text, cost, requires_tap, tapped) in [
+        (
+            "{1}: Return target creature card from your graveyard to the battlefield.",
+            ManaCost::new(1, 0, 0, 0, 0, 0),
+            false,
+            false,
+        ),
+        (
+            "{2}{B}, {T}: Return target creature card from your graveyard to the battlefield tapped.",
+            ManaCost::new(2, 0, 0, 1, 0, 0),
+            true,
+            true,
+        ),
+    ] {
+        let face = compile(permanent("Grave Keeper", text));
+        let [compiled] = face.abilities() else {
+            panic!("Expected one activation");
+        };
+        let Ability::TargetedActivated(ability) = &compiled.ability else {
+            panic!("Expected a targeted activation");
+        };
+        assert_eq!(ability.description, text);
+        assert_eq!(ability.cost, cost);
+        assert_eq!(ability.requires_tap, requires_tap);
+        assert_eq!(
+            ability.effect,
+            Effect::ReturnFromGraveyardToBattlefield {
+                target: TargetSpec::CreatureCardInOwnGraveyard,
+                tapped,
+            },
+        );
+    }
+}
+
+#[test]
+fn rejects_unsupported_draw_permission_and_graveyard_clauses() {
+    for (text, expected) in [
+        ("Draw X cards.", Capability::Draw),
+        ("Draw two card.", Capability::Draw),
+        ("Draw 4294967296 cards.", Capability::Draw),
+        (
+            "You may play an additional land from your graveyard this turn.\nDraw a card.",
+            Capability::OptionalChoice,
+        ),
+        (
+            "You may play an additional land this turn if you have no cards in hand.",
+            Capability::Conditional,
+        ),
+        (
+            "You may play an additional land this turn. Draw a card. Search your library.",
+            Capability::Search,
+        ),
+        (
+            "Return target creature card from your graveyard to the battlefield tapped.",
+            Capability::Targeting,
+        ),
+    ] {
+        let result = compile_face(sorcery(text));
+        assert!(result.compiled.is_none(), "{text}");
+        assert_eq!(result.diagnostics[0].capability, expected, "{text}");
+    }
+
+    for (text, expected) in [
+        (
+            "{X}: Return target creature card from your graveyard to the battlefield.",
+            Capability::Activation,
+        ),
+        (
+            "{1}, Sacrifice a creature: Return target creature card from your graveyard to the battlefield.",
+            Capability::Activation,
+        ),
+        (
+            "{1}: Return target creature card from a graveyard to the battlefield.",
+            Capability::Targeting,
+        ),
+        (
+            "{1}: Return target Rat creature card from your graveyard to the battlefield.",
+            Capability::Targeting,
+        ),
+        (
+            "{1}: Return target creature card from your graveyard to the battlefield tapped. Activate only as a sorcery.",
+            Capability::Targeting,
+        ),
+    ] {
+        let result = compile_face(permanent("Grave Keeper", text));
+        assert!(result.compiled.is_none(), "{text}");
+        assert_eq!(result.diagnostics[0].capability, expected, "{text}");
+    }
+}
+
+#[test]
 fn rejects_modes_before_resolution() {
     let modes = "Choose one —\n• Draw a card.\n• Create a Treasure token.";
     let activation = format!("{{T}}: {modes}");

@@ -338,6 +338,17 @@ mod tests {
         act(&mut game, &Action::PassPriority);
         assert!(game.state().battlefield.contains(&commander));
         assert!(game.state().objects[&land].tapped);
+        let entries: Vec<_> = game.state().rules_events.iter().filter_map(|event| {
+            match event.kind {
+                crate::events::RulesEventKind::ZoneTransition { before, after } => {
+                    Some((before.object.id, before.object.zone, after.object.zone))
+                }
+                _ => None,
+            }
+        }).collect();
+        use crate::card::ZoneType::{Battlefield, Hand, Stack};
+        assert_eq!(entries, [(land, Hand, Battlefield), (commander, Stack, Battlefield)]);
+        assert!(game.state().resolving_entry.is_none());
         // Resolve the commander's compiled ETB, then sacrifice its generated
         // Treasure for an explicit color without using the stack.
         act(&mut game, &Action::PassPriority);

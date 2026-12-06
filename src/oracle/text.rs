@@ -389,6 +389,17 @@ fn tap_mana(text: Text<'_>) -> Option<ManaAbility> {
 }
 
 fn compile_activation(compiler: &mut Compiler<'_>, text: Text<'_>, cost: Text<'_>, body: Text<'_>) {
+    let graveyard_return = body
+        .strip_prefix("Return target creature card from your graveyard to the battlefield")
+        .and_then(|suffix| {
+            if suffix.is("") {
+                Some(false)
+            } else if suffix.is(" tapped") {
+                Some(true)
+            } else {
+                None
+            }
+        });
     let (mana, tap) = if cost.raw.eq_ignore_ascii_case("{t}") {
         (Some(ManaCost::zero()), true)
     } else if let Some((amount, tap)) = cost.split(",") {
@@ -400,18 +411,31 @@ fn compile_activation(compiler: &mut Compiler<'_>, text: Text<'_>, cost: Text<'_
         (parse_mana_cost(cost.raw), false)
     };
     let valid_cost_shape = cost.split(",").is_none() || tap;
-    let mana = mana
-        .filter(|mana| valid_cost_shape && mana.colors().is_empty() && (tap || mana.generic > 0));
+    let mana = mana.filter(|mana| {
+        valid_cost_shape
+            && (graveyard_return.is_some() || mana.colors().is_empty())
+            && (tap || mana.cmc() > 0)
+    });
     if mana.is_none() {
+        let message = if graveyard_return.is_some() {
+            "Activation requires a tap or fixed mana cost with an optional tap"
+        } else {
+            "Activation requires a tap or fixed generic mana cost with an optional tap"
+        };
         compiler.error(
             cost,
             Capability::Activation,
             DiagnosticKind::Unsupported,
-            "Activation requires a tap or fixed generic mana cost with an optional tap",
+            message,
         );
     }
     let bounce = |target| Effect::BounceTo { zone: crate::card::ZoneType::Hand, target };
-    let effect = if body.is("Untap target creature") {
+    let effect = if let Some(tapped) = graveyard_return {
+        Some(Effect::ReturnFromGraveyardToBattlefield {
+            target: TargetSpec::CreatureCardInOwnGraveyard,
+            tapped,
+        })
+    } else if body.is("Untap target creature") {
         Some(Effect::UntapTarget { target: TargetSpec::AnyCreature })
     } else if body.is("Return target creature to its owner's hand") {
         Some(bounce(TargetSpec::AnyCreature))
@@ -623,7 +647,10 @@ fn parse_effect(compiler: &mut Compiler<'_>, text: Text<'_>, depth: usize) -> Op
         .strip_prefix("if you have no cards in hand, ")
         .or_else(|| {
             let (effect, suffix) = first.split(" if ")?;
-            (suffix.is("you have no cards in hand") && effect.split(",").is_none())
+            // A condition on using a land play would need to be checked when it is used.
+            (suffix.is("you have no cards in hand")
+                && effect.split(",").is_none()
+                && effect.strip_prefix("you may play ").is_none())
                 .then_some(effect)
         });
 
@@ -675,8 +702,13 @@ fn parse_effect(compiler: &mut Compiler<'_>, text: Text<'_>, depth: usize) -> Op
         return compile_sequence(compiler, first, rest, nested);
     }
 
-    if text.is("draw a card") || text.is("draw one card") {
-        Some(Effect::DrawCards { count: 1 })
+    let draw = text
+        .strip_prefix("draw ")
+        .or_else(|| text.strip_prefix("you draw "));
+    if let Some(count) = draw.and_then(draw_count) {
+        Some(Effect::DrawCards { count })
+    } else if text.is("you may play an additional land this turn") {
+        Some(Effect::ExtraLandDrop)
     } else if text.is("discard a card") || text.is("discard one card") {
         Some(Effect::DiscardCards {
             count: 1,
@@ -710,7 +742,7 @@ fn parse_effect(compiler: &mut Compiler<'_>, text: Text<'_>, depth: usize) -> Op
             (ModeChoice, DiagnosticKind::Unsupported)
         } else if text.strip_prefix("you may ").is_some() {
             (OptionalChoice, DiagnosticKind::Unsupported)
-        } else if text.strip_prefix("draw ").is_some() {
+        } else if draw.is_some() {
             (Draw, DiagnosticKind::Unsupported)
         } else if text.strip_prefix("discard ").is_some() {
             (Discard, DiagnosticKind::Unsupported)
@@ -733,6 +765,25 @@ fn parse_effect(compiler: &mut Compiler<'_>, text: Text<'_>, depth: usize) -> Op
         );
         None
     }
+}
+
+fn draw_count(text: Text<'_>) -> Option<u32> {
+    let (amount, cards) = text.split(" ")?;
+    let count = match amount.raw.to_ascii_lowercase().as_str() {
+        "a" | "one" => 1,
+        "two" => 2,
+        "three" => 3,
+        "four" => 4,
+        "five" => 5,
+        "six" => 6,
+        "seven" => 7,
+        "eight" => 8,
+        "nine" => 9,
+        "ten" => 10,
+        numeral if numeral.bytes().all(|byte| byte.is_ascii_digit()) => numeral.parse().ok()?,
+        _ => return None,
+    };
+    (count > 0 && cards.is(if count == 1 { "card" } else { "cards" })).then_some(count)
 }
 
 fn compile_sequence(

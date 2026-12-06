@@ -3971,7 +3971,7 @@ pub fn build_sample_db() -> CardDatabase {
                 cost: ManaCost::new(1, 0, 0, 1, 0, 0),
                 requires_tap: false,
                 sacrifice_cost: None, life_cost: 0,
-                effect: Effect::ReturnFromGraveyardToBattlefield { target: TargetSpec::Controller },
+                effect: Effect::ReturnFromGraveyardToBattlefield { target: TargetSpec::Controller, tapped: false },
                 description: "{1}{B}, Exile four cards from your graveyard: Return a Rat creature card from your graveyard to the battlefield.".into(),
             },
         ],
@@ -4269,7 +4269,7 @@ pub fn build_sample_db() -> CardDatabase {
         triggered_abilities: vec![
             TriggeredAbility {
                 trigger: TriggerCondition::DealsCombatDamageToPlayer,
-                effect: Effect::ReturnFromGraveyardToBattlefield { target: TargetSpec::Controller },
+                effect: Effect::ReturnFromGraveyardToBattlefield { target: TargetSpec::Controller, tapped: false },
                 description: "Whenever Ink-Eyes, Servant of Oni deals combat damage to a player, put target creature card from that player's graveyard onto the battlefield under your control.".into(),
             },
         ],

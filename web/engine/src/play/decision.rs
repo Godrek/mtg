@@ -246,7 +246,7 @@ impl WebSession {
 }
 
 impl WebSession {
-    fn answer_checked(
+    pub(super) fn answer_checked(
         &mut self,
         session_revision: u32,
         decision_revision: u32,

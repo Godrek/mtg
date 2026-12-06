@@ -1,4 +1,4 @@
-use crate::card::{ObjectId, TriggerCondition};
+use crate::card::{CardType, ObjectId, TriggerCondition, ZoneType};
 use crate::events::{GameEvent, RulesEvent, RulesEventKind};
 use crate::game::{GameState, PendingTrigger, PlayerIndex, StackEntry, StackSource};
 
@@ -253,22 +253,41 @@ pub(super) fn mana_from_swamp_bonus_count(state: &GameState, player: PlayerIndex
 /// Record the committed event, then collect all matching triggers before placement.
 pub(super) fn dispatch(state: &mut GameState, event: RulesEvent) {
     state.rules_events.push(event);
+    let entry_controller = match event.kind {
+        RulesEventKind::ZoneTransition { after, .. }
+            if after.object.zone == ZoneType::Battlefield
+                && !super::movement::is_battlefield_land(state, event.object) =>
+        {
+            Some(after.controller)
+        }
+        RulesEventKind::LandEntered => Some(state.permanent_controller(event.object)),
+        RulesEventKind::ZoneTransition { .. } | RulesEventKind::TappedForMana => return,
+        _ => None,
+    };
+    if let Some(entrant_controller) = entry_controller {
+        let Some(entrant) = state.get_characteristics(event.object) else {
+            return;
+        };
+        collect_matching(state, |condition, source, controller| match condition {
+            TriggerCondition::EntersBattlefield => source == event.object,
+            TriggerCondition::ALandYouControlEnters => {
+                entrant.card_types.contains(&CardType::Land) && controller == entrant_controller
+            }
+            TriggerCondition::ACreatureEnters => entrant.card_types.contains(&CardType::Creature),
+            _ => false,
+        });
+        return;
+    }
     let is_creature = state.is_creature(event.object);
-    collect_matching(state, |condition, source, controller| match event.kind {
-        RulesEventKind::ZoneTransition { .. } | RulesEventKind::TappedForMana => false,
+    collect_matching(state, |condition, _, controller| match event.kind {
         RulesEventKind::LandPlayed => {
             *condition == TriggerCondition::YouPlayALand && controller == event.actor
         }
-        RulesEventKind::LandEntered => match condition {
-            TriggerCondition::EntersBattlefield => source == event.object,
-            TriggerCondition::ALandYouControlEnters => controller == event.actor,
-            TriggerCondition::ACreatureEnters => is_creature,
-            _ => false,
-        },
         RulesEventKind::SpellCast => cast_matches(condition, controller, event.actor, is_creature),
         RulesEventKind::CardDiscarded => {
             *condition == TriggerCondition::YouDiscardACard && controller == event.actor
         }
+        _ => false,
     });
 }
 
@@ -280,13 +299,22 @@ fn collect_matching(
     for &source in &state.battlefield {
         let inst = &state.objects[&source];
         if let Some(def) = state.card_db().get(inst.card_def_id) {
+            if def.triggered_abilities.is_empty() {
+                continue;
+            }
+            let Some(chars) = state.get_characteristics(source) else {
+                continue;
+            };
+            if chars.abilities_removed {
+                continue;
+            }
             for (index, trigger) in def.triggered_abilities.iter().enumerate() {
-                if matches(&trigger.trigger, source, inst.controller) {
+                if matches(&trigger.trigger, source, chars.controller) {
                     found.push(PendingTrigger {
                         effect: state.rules_v2.as_ref().map(|_| trigger.effect.clone()),
                         source_id: source,
                         ability_index: index,
-                        controller: inst.controller,
+                        controller: chars.controller,
                         targets: vec![],
                     });
                 }

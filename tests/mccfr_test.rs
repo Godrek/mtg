@@ -1227,72 +1227,54 @@ fn test_commander_goldfish_kinnan_deck() {
 }
 
 #[test]
-fn test_commander_goldfish_deep_training_convergence() {
-    // Deep training test: validates that with more iterations, the MCCFR strategy
-    // improves. This is the test you'd run on dedicated hardware with higher
-    // iteration counts (e.g., 100-500+) to confirm convergence.
-    //
-    // CI-friendly budget: 10 vs 30 iterations.
+fn test_commander_goldfish_training_retains_information_sets() {
     let db = sample::build_sample_db();
     let (deck, commander) = sample::brimaz_commander_deck();
-    let state = setup_commander_goldfish_game(&deck, commander);
+    let mut state = GameState::new_commander(2);
+    state.card_db = Some(Arc::new(db.clone()));
+    rules::setup_commander_game_seeded(&mut state, &deck, &deck, commander, commander, 0);
 
-    let bucketed = BucketedAbstraction;
+    // Training reshuffles each iteration. Compare checkpoints of the same
+    // unpruned regret table so the assertion holds for every shuffle.
     let config = McfrConfig { max_depth: 6, max_actions: 800, max_nodes_per_iteration: 0 };
-
-    // Train with fewer iterations
-    let tables_10 = mccfr::train_goldfish_with_abstraction(
-        &state, 10, &config, &bucketed, 0,
+    let mut pilot_at_10 = None;
+    let tables = mccfr::train_goldfish_with_progress(
+        &state, 30, &config, &BucketedAbstraction, 0,
+        |iteration, _, tables| {
+            if iteration == 10 {
+                assert!(mccfr::approximate_exploitability(tables).is_finite());
+                pilot_at_10 = Some(tables[0].clone());
+            }
+        },
     );
-    let exploit_10 = mccfr::approximate_exploitability(&tables_10);
-    let strat_10 = AbstractedMcfrStrategy::new(
-        tables_10[0].clone(),
-        Box::new(BucketedAbstraction),
-    );
+    let pilot_at_10 = pilot_at_10.expect("missing iteration 10 checkpoint");
+    assert!(!pilot_at_10.data.is_empty());
+    assert!(mccfr::approximate_exploitability(&tables).is_finite());
+    let [pilot_at_30, _] = tables;
+    for (&key, previous) in &pilot_at_10.data {
+        let retained = pilot_at_30.get(key).expect("lost a previously trained information set");
+        assert!(retained.visit_count >= previous.visit_count, "lost visits for information set {key}");
+    }
 
-    // Train with more iterations
-    let tables_30 = mccfr::train_goldfish_with_abstraction(
-        &state, 30, &config, &bucketed, 0,
-    );
-    let exploit_30 = mccfr::approximate_exploitability(&tables_30);
-    let strat_30 = AbstractedMcfrStrategy::new(
-        tables_30[0].clone(),
-        Box::new(BucketedAbstraction),
-    );
-
-    let num_games = 50;
-    let results_10 = simulate_commander_goldfish(&db, &deck, commander, &strat_10, num_games);
-    let results_30 = simulate_commander_goldfish(&db, &deck, commander, &strat_30, num_games);
-
-    let stats_10 = mccfr::training_stats(&tables_10);
-    let stats_30 = mccfr::training_stats(&tables_30);
-
-    eprintln!("\n=== Commander Goldfish Convergence Test ===");
-    eprintln!(
-        "10 iters: info_sets={}, exploit={:.4}, win={:.0}%, avg_kill=T{:.2}",
-        stats_10.total_info_sets[0], exploit_10,
-        results_10.win_rate() * 100.0, results_10.avg_kill_turn,
-    );
-    eprintln!(
-        "30 iters: info_sets={}, exploit={:.4}, win={:.0}%, avg_kill=T{:.2}",
-        stats_30.total_info_sets[0], exploit_30,
-        results_30.win_rate() * 100.0, results_30.avg_kill_turn,
-    );
-
-    // More training should discover more of the game tree
-    assert!(
-        stats_30.total_info_sets[0] >= stats_10.total_info_sets[0],
-        "30 iters should discover >= info sets than 10 iters ({} vs {})",
-        stats_30.total_info_sets[0], stats_10.total_info_sets[0],
-    );
-
-    // Exploitability should be finite
-    assert!(exploit_10.is_finite(), "Exploitability should be finite (10 iters)");
-    assert!(exploit_30.is_finite(), "Exploitability should be finite (30 iters)");
-
-    // All games must complete
-    assert_eq!(results_10.total_games, num_games);
-    assert_eq!(results_30.total_games, num_games);
+    // Each policy must finish the same 50 bounded simulations. The seeds fix
+    // the initial deals; the learned policy still samples its actions.
+    // run_goldfish_loop records a capped game as a draw. These are the
+    // simulator's turn and action budgets for this bounded Brimaz matchup.
+    const TURN_LIMIT: u32 = 20;
+    const ACTION_LIMIT: u32 = 10_000;
+    for (iteration, policy) in [(10, pilot_at_10), (30, pilot_at_30)] {
+        let strategy = AbstractedMcfrStrategy::new(policy, Box::new(BucketedAbstraction));
+        for seed in 0..50 {
+            let game = simulation::run_commander_goldfish_game_seeded(
+                &db, &deck, commander, &strategy, seed,
+            );
+            assert!(game.actions_taken > 0, "empty simulation at iteration {iteration}, seed {seed}");
+            assert!(
+                game.winner.is_some() || game.turns > TURN_LIMIT || game.actions_taken >= ACTION_LIMIT,
+                "premature stop at iteration {iteration}, seed {seed}: {game:?}"
+            );
+        }
+    }
 }
 
 #[test]

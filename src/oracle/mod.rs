@@ -14,7 +14,7 @@ use serde::Serialize;
 use shared::{parse_type_line, split_type_line, type_word};
 use text::{compile_text, Text};
 
-pub const COMPILER_VERSION: &str = "5";
+pub const COMPILER_VERSION: &str = "6";
 pub const PROFILE: &str = "commander-goldfish-v2-r3";
 const MAX_FIELD_BYTES: usize = 16_384;
 

@@ -8,6 +8,8 @@ use serde::Serialize;
 mod decks;
 mod decision;
 mod saves;
+#[cfg(test)]
+mod r4_replay;
 use wasm_bindgen::prelude::*;
 
 #[derive(Serialize)]

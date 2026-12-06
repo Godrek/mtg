@@ -27,6 +27,8 @@ pub enum Instruction {
         then: ColorOperation,
     },
     GainLife(u32),
+    DrawCards(u32),
+    GrantLandPlay,
 }
 
 // The continuation operand is bound to the validated answer by its variant.
@@ -334,6 +336,10 @@ impl Execution {
                 }
                 Instruction::GainLife(amount) => super::gain_life(game, self.chooser, amount),
                 Instruction::Draw => super::draw_cards(game, self.chooser, 1),
+                Instruction::DrawCards(count) => {
+                    super::draw_cards(game, self.chooser, count as usize);
+                }
+                Instruction::GrantLandPlay => game.grant_land_play(self.chooser),
                 Instruction::Create(artifact) => {
                     let token = match artifact {
                         Artifact::Food => PredefinedToken::Food,
