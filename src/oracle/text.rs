@@ -410,11 +410,26 @@ fn compile_activation(compiler: &mut Compiler<'_>, text: Text<'_>, cost: Text<'_
             "Activation requires a tap or fixed generic mana cost with an optional tap",
         );
     }
-    if body.is("Untap target creature") {
+    let bounce = |target| Effect::BounceTo { zone: crate::card::ZoneType::Hand, target };
+    let effect = if body.is("Untap target creature") {
+        Some(Effect::UntapTarget { target: TargetSpec::AnyCreature })
+    } else if body.is("Return target creature to its owner's hand") {
+        Some(bounce(TargetSpec::AnyCreature))
+    } else if body.is("Return target permanent to its owner's hand") {
+        Some(bounce(TargetSpec::AnyPermanent))
+    } else {
+        let mut names = self_names(compiler.face.name, &compiler.definition.card_types);
+        if compiler.definition.supertypes.contains(&crate::card::Supertype::Legendary) {
+            if let Some((short, _)) = compiler.face.name.split_once(',') { names.push(short); }
+        }
+        names.into_iter().any(|name| body.strip_prefix("Return ").and_then(|s| s.strip_prefix(name))
+            .is_some_and(|s| s.is(" to its owner's hand"))).then(|| bounce(TargetSpec::NoTarget))
+    };
+    if let Some(effect) = effect {
         if let Some(cost) = mana {
             compiler.oracle_ability(text, Ability::TargetedActivated(ActivatedAbility {
                 cost, requires_tap: tap, sacrifice_cost: None, life_cost: 0,
-                effect: Effect::UntapTarget { target: TargetSpec::AnyCreature },
+                effect,
                 description: compiler.face.oracle_text[text.span().start..text.span().end].to_owned(),
             }));
         }

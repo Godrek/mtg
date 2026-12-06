@@ -81,7 +81,9 @@ pub fn respond_decision(
         state.rules_v2 = None;
         return Err(Error::NoDecision);
     };
+    state.rules_v2.as_mut().unwrap().strict = exec.strict;
     let result = exec.respond(state, revision, actor, answer);
+    exec.rejected_move = state.rules_v2.as_ref().and_then(|e| e.rejected_move);
     let pending = exec.is_pending();
     state.rules_v2 = Some(exec);
     result?;
@@ -126,6 +128,7 @@ pub(super) fn resolve_top_of_stack(state: &mut GameState) {
         state.resolving_v2 = true;
         if let Some(program) = program_for(state, &entry) {
             let mut exec = state.rules_v2.replace(Default::default()).unwrap();
+            state.rules_v2.as_mut().unwrap().strict = strict;
             let controller = entry.controller;
             state.resolving_entry = Some(entry);
             if let Err(error) = exec.start(state, exec.revision(), controller, program) {
@@ -137,6 +140,7 @@ pub(super) fn resolve_top_of_stack(state: &mut GameState) {
                 }
                 panic!("invalid stack program: {error:?}");
             }
+            exec.rejected_move = state.rules_v2.as_ref().and_then(|e| e.rejected_move);
             let pending = exec.is_pending();
             state.rules_v2 = Some(exec);
             if !pending {

@@ -255,7 +255,7 @@ pub(super) fn dispatch(state: &mut GameState, event: RulesEvent) {
     state.rules_events.push(event);
     let is_creature = state.is_creature(event.object);
     collect_matching(state, |condition, source, controller| match event.kind {
-        RulesEventKind::TappedForMana => false,
+        RulesEventKind::ZoneTransition { .. } | RulesEventKind::TappedForMana => false,
         RulesEventKind::LandPlayed => {
             *condition == TriggerCondition::YouPlayALand && controller == event.actor
         }

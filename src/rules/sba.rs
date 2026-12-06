@@ -203,6 +203,20 @@ pub(super) fn stabilize(state: &mut GameState) -> bool {
 
         loop {
             let mut any_action = false;
+            // CR 704.5d: tokens reach their destination before the next SBA.
+            if v2 {
+                for player in &mut state.players {
+                    for zone in [&mut player.hand, &mut player.graveyard, &mut player.exile, &mut player.library, &mut player.command_zone] {
+                        zone.retain(|id| {
+                            if state.objects.get(id).is_some_and(|o| o.is_token) {
+                                state.objects.remove(id);
+                                any_action = true;
+                                false
+                            } else { true }
+                        });
+                    }
+                }
+            }
             let mut departures = Departures::default();
 
             // CR 704.5a: Player with 0 or less life loses

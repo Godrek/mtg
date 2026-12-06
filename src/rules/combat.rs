@@ -82,7 +82,7 @@ pub(super) fn resolve_combat_damage(state: &mut GameState, first_strike_only: bo
                 .cloned()
                 .unwrap_or_default();
 
-            if blockers.is_empty() {
+            if !state.combat.attacker_blockers.contains_key(&attacker_id) {
                 // Unblocked — damage to defending player
                 damage_events.push(DamageEvent {
                     source_id: attacker_id,

@@ -475,3 +475,132 @@ fn targeted_activation_rechecks_incarnations_and_live_legality() {
     resolve(&mut game);
     assert!(game.objects[&foe].tapped);
 }
+
+#[test]
+fn return_activation_uses_owner_and_revalidates_current_incarnation() {
+    use crate::{action::legal_actions, events::RulesEventKind, game::Target};
+    use ZoneType::{Battlefield, Exile, Hand};
+    let mut db = CardDatabase::new();
+    db.insert(
+        compile(permanent(
+            "Mage",
+            "{1}: Return target creature to its owner's hand.",
+        ))
+        .to_card_def(1),
+    );
+    db.insert(basic_forest().to_card_def(2));
+    db.insert(
+        compile(OracleFace {
+            name: "Equipment fixture",
+            type_line: "Artifact — Equipment",
+            mana_cost: Some("{1}"),
+            oracle_text: "Equipped creature has haste and hexproof.\nEquip {1}",
+            ..Default::default()
+        })
+        .to_card_def(3),
+    );
+    let mut game = GameState::new(2);
+    game.card_db = Some(Arc::new(db));
+    game.rules_v2 = Some(Default::default());
+    game.phase = Phase::PreCombatMain;
+    let mage = game.create_card_in_zone(1, 0, Battlefield);
+    let target = game.create_card_in_zone(1, 1, Battlefield);
+    let forest = game.create_card_in_zone(2, 0, Battlefield);
+    let gear = game.create_card_in_zone(3, 0, Battlefield);
+    game.set_permanent_controller(target, 0);
+    game.attach(gear, target);
+    game.refresh_continuous_effects();
+    game.objects.get_mut(&target).unwrap().plus_counters = 2;
+    game.objects.get_mut(&target).unwrap().tapped = true;
+    game.players[0].mana_pool.colorless = 1;
+    let activate = |id| Action::ActivateAbility {
+        object_id: mage,
+        ability_index: 0,
+        targets: vec![Target::Object(id)],
+    };
+    assert!(!legal_actions(&game).contains(&activate(forest)));
+    assert!(legal_actions(&game).contains(&activate(target)));
+    rules::apply_action(&mut game, &activate(target));
+    let pending = game.snapshot();
+    let resolve = |g: &mut GameState| {
+        rules::apply_action(g, &Action::PassPriority);
+        rules::apply_action(g, &Action::PassPriority);
+    };
+    game.move_object(mage, Battlefield, Exile);
+    resolve(&mut game);
+    assert!(game.players[1].hand.contains(&target));
+    assert!(!game.players[0].hand.contains(&target));
+    assert_eq!(game.objects[&gear].attached_to, None);
+    assert!(game.objects[&target].attachments.is_empty());
+    let new = &game.objects[&target];
+    assert_eq!(
+        (new.controller, new.plus_counters, new.tapped),
+        (1, 0, false)
+    );
+    assert!(
+        matches!(game.rules_events.last().unwrap().kind, RulesEventKind::ZoneTransition { before, after }
+        if before.tapped && before.controller == 0 && after.controller == 1 && after.object.zone == Hand &&
+            after.object.generation == before.object.generation + 1)
+    );
+    game.restore(pending.clone());
+    game.move_object(target, Battlefield, Exile);
+    game.move_object(target, Exile, Battlefield);
+    resolve(&mut game);
+    assert!(game.battlefield.contains(&target));
+    game.restore(pending.clone());
+    game.objects
+        .get_mut(&target)
+        .unwrap()
+        .temp_keywords
+        .push(KeywordAbility::Shroud);
+    game.invalidate_characteristics_cache();
+    resolve(&mut game);
+    assert!(game.battlefield.contains(&target));
+    game.restore(pending);
+    game.objects.get_mut(&target).unwrap().is_token = true;
+    resolve(&mut game);
+    assert!(!game.objects.contains_key(&target));
+    assert!(!game.players[1].hand.contains(&target));
+    assert!(
+        matches!(game.rules_events.last().unwrap().kind, RulesEventKind::ZoneTransition { after, .. } if after.token && after.object.zone == Hand)
+    );
+}
+
+#[test]
+fn return_preflight_rejects_special_rules_without_writes() {
+    use crate::rules::movement::{transition, Destination, MoveError, ZoneRef};
+    let mut db = CardDatabase::new();
+    db.insert(basic_forest().to_card_def(1));
+    let mut game = GameState::new_commander(2);
+    game.card_db = Some(Arc::new(db));
+    let id = game.create_card_in_zone(1, 0, ZoneType::Battlefield);
+    let reference = ZoneRef {
+        id,
+        generation: game.objects[&id].zone_change_count,
+        zone: ZoneType::Battlefield,
+    };
+    let attempt = |g: &mut GameState, r| transition(g, 1, r, Destination::OwnersHand);
+    assert_eq!(
+        attempt(
+            &mut game,
+            ZoneRef {
+                zone: ZoneType::Hand,
+                ..reference
+            }
+        ),
+        Err(MoveError::StaleSource)
+    );
+    game.players[0].commander_object_id = Some(id);
+    assert_eq!(
+        attempt(&mut game, reference),
+        Err(MoveError::CommanderChoice)
+    );
+    game.players[0].commander_object_id = None;
+    let linked = game.create_card_in_zone(1, 1, ZoneType::Exile);
+    game.objects.get_mut(&linked).unwrap().exiled_by = Some(id);
+    assert_eq!(attempt(&mut game, reference), Err(MoveError::LinkedExile));
+    assert!(game.players[1].exile.contains(&linked));
+    assert_eq!(game.objects[&id].zone_change_count, reference.generation);
+    assert!(game.rules_events.is_empty());
+    assert!(game.battlefield.contains(&id));
+}

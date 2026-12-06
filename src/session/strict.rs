@@ -23,6 +23,7 @@ pub enum StrictError {
     IllegalAction,
     StaleRevision,
     UnsupportedStackEntry(u64),
+    UnsupportedZoneTransition(rules::movement::MoveError),
     Decision(decision::Error),
 }
 
@@ -138,6 +139,9 @@ impl StrictSession {
         if !execution.is_pending() {
             rules::check_state_based_actions(&mut candidate);
         }
+        if let Some(reason) = candidate.rules_v2.as_ref().and_then(|e| e.rejected_move) {
+            return Err(StrictError::UnsupportedZoneTransition(reason));
+        }
         self.state = candidate;
         self.revision = next;
         Ok(())
@@ -151,8 +155,11 @@ impl StrictSession {
         answer: decision::Answer,
     ) -> Result<(), StrictError> {
         let next = self.next_revision(revision)?;
-        rules::respond_decision(&mut self.state, decision_revision, actor, answer)
+        let mut candidate = self.state.clone();
+        rules::respond_decision(&mut candidate, decision_revision, actor, answer)
             .map_err(StrictError::Decision)?;
+        if let Some(reason) = candidate.rules_v2.as_ref().and_then(|e| e.rejected_move) { return Err(StrictError::UnsupportedZoneTransition(reason)); }
+        self.state = candidate;
         self.revision = next;
         Ok(())
     }
@@ -372,6 +379,45 @@ mod tests {
         );
         assert_eq!(game.state().players[0].mana_pool.green, 1);
         assert!(game.state().stack.is_empty());
+    }
+
+    #[test]
+    fn targeted_return_resolves_or_rejects_commander_choice_atomically() {
+        let mut catalog = catalog();
+        let commander = compile_face(OracleFace {
+            name: "Return fixture", type_line: "Legendary Creature — Elf",
+            mana_cost: Some("{G}"), power: Some("1"), toughness: Some("1"),
+            oracle_text: "Haste.
+{T}: Return target permanent to its owner's hand.",
+        }).compiled.unwrap();
+        catalog.insert(1, commander);
+        let deck = deck();
+        for commander_target in [false, true] {
+            let mut game = StrictSession::new(&catalog, [&deck; 2], [1; 2], 77).unwrap();
+            first_main(&mut game);
+            let land = game.state().players[0].hand[0];
+            let source = game.state().players[0].commander_object_id.unwrap();
+            act(&mut game, &Action::PlayLand { object_id: land });
+            act(&mut game, &Action::CastCommander { object_id: source, targets: vec![] });
+            act(&mut game, &Action::PassPriority);
+            act(&mut game, &Action::PassPriority);
+            let target = if commander_target { source } else { land };
+            act(&mut game, &Action::ActivateAbility { object_id: source, ability_index: 0,
+                targets: vec![crate::game::Target::Object(target)] });
+            act(&mut game, &Action::PassPriority);
+            let revision = game.revision();
+            let before = serde_json::to_value(game.state()).unwrap();
+            let result = game.apply_action(revision, game.state().priority_player, &Action::PassPriority);
+            if commander_target {
+                assert_eq!(result, Err(StrictError::UnsupportedZoneTransition(rules::movement::MoveError::CommanderChoice)));
+                assert_eq!(game.revision(), revision);
+                assert_eq!(serde_json::to_value(game.state()).unwrap(), before);
+            } else {
+                result.unwrap();
+                assert!(game.state().players[0].hand.contains(&land));
+                assert!(!game.state().objects[&land].tapped);
+            }
+        }
     }
 
     #[test]

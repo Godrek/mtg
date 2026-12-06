@@ -94,6 +94,7 @@ pub fn scenarios(
         "c8b143ad-43ec-4e0d-a440-e348daa31391" => {
             Some(ResourceScenario::Equipment { shroud: false })
         }
+        "645fb11b-d684-4bec-8532-8fa97e8f7b28" => Some(ResourceScenario::ReturnLand),
         AZUSA => Some(ResourceScenario::ExtraLand),
         "0895c9b7-ae7d-4bb3-af17-3b75deb50a25" | "0bc7f093-bef0-4f1a-852c-4b75ebf54838" => {
             Some(ResourceScenario::CommanderMana)
@@ -109,6 +110,7 @@ pub fn scenarios(
         return vec![Scenario {
             name: match scenario {
                 ResourceScenario::Equipment { .. } => "strict_equip_with_targeted_response",
+                ResourceScenario::ReturnLand => "strict_return_land_to_owner_hand",
                 ResourceScenario::ExtraLand => "strict_extra_land_limit",
                 ResourceScenario::CommanderMana => "strict_commander_color_choice",
                 ResourceScenario::GlobalForest => "strict_land_grants_itself_green",
@@ -255,6 +257,7 @@ fn apply(game: &mut GameState, action: Action) -> Result<(), &'static str> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResourceScenario {
+    ReturnLand,
     Equipment { shroud: bool },
     ExtraLand,
     CommanderMana,
@@ -339,6 +342,44 @@ fn strict_resource_scenario(
                 {
                     return strict_equip(&mut session, id, host, opponent, shroud);
                 }
+            }
+            if scenario == ResourceScenario::ReturnLand {
+                let generation = state.objects[&id].zone_change_count;
+                let action = Action::ActivateAbility {
+                    object_id: id,
+                    ability_index: 0,
+                    targets: vec![],
+                };
+                let fabricated = Action::ActivateAbility {
+                    object_id: id,
+                    ability_index: 0,
+                    targets: vec![mtg_gto::game::Target::Object(id)],
+                };
+                let revision = session.revision();
+                if session.apply_action(revision, actor, &fabricated)
+                    != Err(StrictError::IllegalAction)
+                {
+                    return Err("A self return accepted a target");
+                }
+                session
+                    .apply_action(revision, actor, &action)
+                    .map_err(|_| "Return activation failed")?;
+                if session.state().stack.len() != 1 || !session.state().battlefield.contains(&id) {
+                    return Err("Land moved before both players passed");
+                }
+                for _ in 0..2 {
+                    let actor = session.state().priority_player;
+                    session
+                        .apply_action(session.revision(), actor, &Action::PassPriority)
+                        .map_err(|_| "Pass failed")?;
+                }
+                let after = session.state();
+                return (after.players[0].hand.contains(&id) && !after.battlefield.contains(&id)
+                    && matches!(after.rules_events.last().map(|e| e.kind),
+                        Some(mtg_gto::events::RulesEventKind::ZoneTransition { before, after })
+                        if before.object.generation == generation && after.object.generation == generation + 1
+                            && before.object.id == id && after.owner == 0 && !after.tapped))
+                    .then_some(()).ok_or("Incorrect return destination or transition fact");
             }
             if scenario == ResourceScenario::GlobalForest {
                 let tap = Action::ActivateManaAbility {

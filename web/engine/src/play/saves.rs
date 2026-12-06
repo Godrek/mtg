@@ -119,6 +119,15 @@ fn valid_rules_records(state: &GameState) -> bool {
     let players = state.players.len();
     if state.rules_order_return.is_some_and(|p| p >= players)
         || state.rules_events.iter().enumerate().any(|(index, event)| {
+            if let mtg_gto::events::RulesEventKind::ZoneTransition { before, after } = event.kind {
+                if before.object.id != event.object || after.object.id != event.object
+                    || before.object.generation.checked_add(1) != Some(after.object.generation)
+                    || after.object.generation != event.generation || before.object.zone != event.from
+                    || after.object.zone != event.to || before.controller >= players || before.owner >= players
+                    || after.owner != before.owner || after.controller != after.owner || before.token != after.token
+                    || event.from != mtg_gto::card::ZoneType::Battlefield || event.to != mtg_gto::card::ZoneType::Hand
+                    || after.tapped { return true; }
+            }
             event.id != index as u64 + 1 || event.actor >= players
                 || event.batch == 0 || event.batch > event.id || event.object >= state.next_object_id
         }) {
@@ -165,7 +174,7 @@ fn valid_rules_records(state: &GameState) -> bool {
                     op => def.activated_abilities.iter().any(|a| TargetedOperation::from_effect(&a.effect) == Some(op)),
                 };
                 captured.is_none() && source.id < state.next_object_id && target.id < state.next_object_id
-                    && entry.targets == [mtg_gto::game::Target::Object(target.id)]
+                    && (if operation == TargetedOperation::ReturnSource { entry.targets.is_empty() && source == target } else { entry.targets == [mtg_gto::game::Target::Object(target.id)] })
                     && state.objects.get(&target.id).is_none_or(|o| o.zone_change_count >= target.generation)
                     && state.objects.get(&source.id).map_or_else(
                         || state.card_db().cards.values().any(provides),

@@ -121,6 +121,8 @@ pub struct Execution {
     pub(super) strict: bool,
     #[serde(skip)]
     pub(crate) rejected_stack_entry: Option<u64>,
+    #[serde(skip)]
+    pub(crate) rejected_move: Option<super::movement::MoveError>,
     revision: u32,
     program: u32,
     chooser: PlayerIndex,
@@ -129,6 +131,8 @@ pub struct Execution {
 }
 
 impl Execution {
+    pub(crate) fn is_certified(&self) -> bool { self.strict }
+
     pub(crate) fn certified() -> Self {
         Self { strict: true, ..Self::default() }
     }

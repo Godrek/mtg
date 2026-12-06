@@ -646,7 +646,11 @@ fn legal_actions_with(state: &GameState, abstraction: CombatAbstraction) -> Vec<
                     }
                     let excluded=if ability.requires_tap {Some(obj_id)} else {None};
                     if crate::rules::can_auto_pay(state,player,&ability.cost,excluded) {
-                        if let Some(op) = crate::rules::targeting::TargetedOperation::from_effect(&ability.effect) {
+                        if let Some(op) = crate::rules::targeting::TargetedOperation::for_activation(state, &ability.effect) {
+                            if op == crate::rules::targeting::TargetedOperation::ReturnSource {
+                                actions.push(Action::ActivateAbility { object_id: obj_id, ability_index: i, targets: vec![] });
+                                continue;
+                            }
                             for &id in &state.battlefield {
                                 if op.legal_target(state, player, id) {
                                     actions.push(Action::ActivateAbility { object_id: obj_id, ability_index: i, targets: vec![Target::Object(id)] });

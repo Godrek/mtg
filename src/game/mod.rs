@@ -1111,6 +1111,14 @@ impl GameState {
         from: ZoneType,
         to: ZoneType,
     ) {
+        // The strict session discards the entire candidate action/decision at its
+        // commit boundary. Let legacy callers finish their internal SBA loops.
+        let certified = self.rules_v2.as_ref().is_some_and(|e| e.is_certified());
+        if certified {
+            if let Some(reason) = crate::rules::movement::special_zone_rule(self, obj_id, from, to) {
+                self.rules_v2.as_mut().unwrap().rejected_move = Some(reason);
+            }
+        }
         // Commander redirect: graveyard/exile -> command zone (see doc above)
         let actual_to = if self.format == GameFormat::Commander
             && (to == ZoneType::Graveyard || to == ZoneType::Exile)
@@ -1193,8 +1201,12 @@ impl GameState {
 
         // CR 111.7: Tokens that leave the battlefield cease to exist.
         // They briefly visit the destination zone then are removed.
+        if certified && from == ZoneType::Battlefield {
+            let generation = self.objects[&obj_id].zone_change_count;
+            crate::rules::movement::reset_departing_permanent(self, obj_id, generation);
+        }
         let is_token = self.objects.get(&obj_id).map_or(false, |i| i.is_token);
-        if is_token && actual_to != ZoneType::Battlefield {
+        if is_token && !certified && actual_to != ZoneType::Battlefield {
             // Token ceases to exist — remove it entirely
             self.objects.remove(&obj_id);
             return;

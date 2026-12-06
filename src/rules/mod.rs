@@ -9,6 +9,7 @@ mod sba;
 mod setup;
 mod tokens;
 pub mod targeting;
+pub mod movement;
 use targeting::TargetedOperation;
 mod triggers;
 
@@ -248,7 +249,7 @@ pub fn apply_action(state: &mut GameState, action: &Action) {
                     return;
                 }
                 let source_is_token = inst.is_token;
-                let targeted = if let Some(op) = TargetedOperation::from_effect(&ability.effect) {
+                let targeted = if let Some(op) = TargetedOperation::for_activation(state, &ability.effect) {
                     let Some((source, target)) = op.select(state, player, obj_id, targets) else { return };
                     Some((op, source, target))
                 } else { None };

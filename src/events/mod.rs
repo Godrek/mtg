@@ -35,6 +35,7 @@ use crate::game::{GameState, PlayerIndex, Target};
 /// Committed rules facts for the migrated paths. IDs are local to a game branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RulesEventKind {
+    ZoneTransition { before: crate::rules::movement::ZoneState, after: crate::rules::movement::ZoneState },
     LandPlayed,
     LandEntered,
     SpellCast,
